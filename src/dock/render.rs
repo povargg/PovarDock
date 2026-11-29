@@ -150,6 +150,13 @@ pub struct FlyoutFrame<'a> {
     pub hover: Option<usize>,
 }
 
+pub(super) struct WindowPreviews<'a> {
+    pub layout: &'a super::window_previews::Layout,
+    pub entries: &'a [super::window_previews::Entry],
+    pub hover: Option<usize>,
+    pub page: Option<&'a str>,
+}
+
 fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCWSTR, scale: f32) -> Result<Formats> {
     unsafe {
         let format = |family: PCWSTR, weight, size| -> Result<IDWriteTextFormat> {
@@ -181,16 +188,16 @@ fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCW
         tip.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
         tip.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         tip.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-        let row = dw.CreateTextFormat(
-            text,
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.5 * scale,
-            w!("en-us"),
-        )?;
+        let row = format(text, DWRITE_FONT_WEIGHT_NORMAL, 11.5)?;
         row.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+        let ellipsis = dw.CreateEllipsisTrimmingSign(&row)?;
+        row.SetTrimming(
+            &DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            },
+            &ellipsis,
+        )?;
         Ok(Formats {
             letter: format(display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0)?,
             time: format(text, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
@@ -383,68 +390,60 @@ impl Renderer {
         }
     }
 
-    /// Draws an app's windows as a list, highlighting the row under the pointer.
-    pub fn draw_windows(
-        &mut self,
-        hwnd: HWND,
-        dpi: u32,
-        palette: &Palette,
-        rows: &[String],
-        hover: Option<usize>,
-    ) -> Result<()> {
+    /// Draws the cards underneath the thumbnails composed by DWM.
+    pub fn draw_windows(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, frame: WindowPreviews<'_>) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
             background(target, palette, 1.0);
-            let size = unsafe { target.rt.GetSize() };
-            for (index, row) in rows.iter().enumerate() {
-                let top = logic::LIST_PAD.1 + index as f32 * logic::LIST_ROW;
-                let line = rect(
-                    logic::LIST_PAD.0,
-                    top,
-                    size.width - logic::LIST_PAD.0,
-                    top + logic::LIST_ROW,
-                );
-                if hover == Some(index) {
+            let dip_rect = |area: RECT| rect(area.left as f32, area.top as f32, area.right as f32, area.bottom as f32);
+            for (index, entry) in frame.entries.iter().enumerate() {
+                let card = dip_rect(frame.layout.card(index));
+                let thumbnail = frame.layout.thumbnail(index).map(dip_rect);
+                if frame.hover == Some(index) || thumbnail.is_some() {
                     unsafe {
-                        target.brush.SetColor(&palette.row_selected);
-                        target.rt.FillRoundedRectangle(&rounded(line, 4.0), &target.brush);
+                        let fill = if frame.hover == Some(index) {
+                            &palette.row_selected
+                        } else {
+                            &palette.tile
+                        };
+                        target.brush.SetColor(fill);
+                        target.rt.FillRoundedRectangle(&rounded(card, 6.0), &target.brush);
+                    }
+                }
+                if let Some(area) = thumbnail {
+                    unsafe {
+                        target.brush.SetColor(&palette.background_solid);
+                        target.rt.FillRoundedRectangle(&rounded(area, 3.0), &target.brush);
+                    }
+                    if !entry.has_thumbnail() {
+                        unsafe { target.brush.SetColor(&palette.subtext) };
+                        text(&target.rt, &target.brush, &formats.small, "Preview unavailable", area);
                     }
                 }
                 unsafe { target.brush.SetColor(&palette.text) };
-                let wide: Vec<u16> = row.encode_utf16().collect();
+                let wide: Vec<u16> = entry.title.encode_utf16().collect();
                 unsafe {
                     target.rt.DrawText(
                         &wide,
                         &formats.row,
-                        &line,
+                        &dip_rect(frame.layout.title(index)),
                         &target.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
             }
+            if let Some(page) = frame.page {
+                unsafe { target.brush.SetColor(&palette.subtext) };
+                text(
+                    &target.rt,
+                    &target.brush,
+                    &formats.small,
+                    page,
+                    dip_rect(frame.layout.footer()),
+                );
+            }
             Ok(())
         })
-    }
-
-    /// The window list's window size in DIPs.
-    pub fn measure_windows(&self, rows: &[String]) -> Result<(f32, f32)> {
-        let mut width = 0.0f32;
-        for row in rows {
-            let wide: Vec<u16> = row.encode_utf16().collect();
-            unsafe {
-                let layout = self
-                    .shared
-                    .dw
-                    .CreateTextLayout(&wide, &self.formats.row, logic::LIST_TEXT_MAX, 1000.0)?;
-                let mut metrics = DWRITE_TEXT_METRICS::default();
-                layout.GetMetrics(&mut metrics)?;
-                width = width.max(metrics.widthIncludingTrailingWhitespace);
-            }
-        }
-        Ok((
-            width.ceil().min(logic::LIST_TEXT_MAX) + 2.0 * logic::LIST_PAD.0,
-            rows.len() as f32 * logic::LIST_ROW + 2.0 * logic::LIST_PAD.1,
-        ))
     }
 
     /// Draws the desktop pill: a dot per desktop, the current one long, then its name.

@@ -34,22 +34,14 @@ const WINDOW_LISTS: [(&str, &str); 3] = [
     ("always", "Always"),
     ("off", "Off"),
 ];
-const DESKTOP_SHORTCUTS: [(&str, &str); 16] = [
+const DESKTOP_SHORTCUTS: [(&str, &str); 8] = [
     ("Alt", "Alt"),
     ("Ctrl", "Ctrl"),
-    ("Shift", "Shift"),
     ("Win", "Win"),
     ("Ctrl+Alt", "Ctrl + Alt"),
-    ("Ctrl+Shift", "Ctrl + Shift"),
-    ("Alt+Shift", "Alt + Shift"),
     ("Ctrl+Win", "Ctrl + Win"),
     ("Alt+Win", "Alt + Win"),
-    ("Shift+Win", "Shift + Win"),
-    ("Ctrl+Alt+Shift", "Ctrl + Alt + Shift"),
     ("Ctrl+Alt+Win", "Ctrl + Alt + Win"),
-    ("Ctrl+Shift+Win", "Ctrl + Shift + Win"),
-    ("Alt+Shift+Win", "Alt + Shift + Win"),
-    ("Ctrl+Alt+Shift+Win", "Ctrl + Alt + Shift + Win"),
     ("", "Off"),
 ];
 const ONBOARDING_STEPS: usize = 3;
@@ -1194,7 +1186,7 @@ impl Settings {
                     .child(divider(p))
                     .child(row(
                         "Switch virtual desktops",
-                        "Hold these keys and press 1–9 to go to that desktop.",
+                        "Press these keys plus 1–9 to switch. Add Shift to take the active window along.",
                         Select::new(&self.desktop_shortcut)
                             .accessibility_label("Virtual desktop shortcut modifiers")
                             .w(px(190.)),
@@ -1276,10 +1268,10 @@ impl Settings {
                     ))
                     .child(divider(p))
                     .child(row(
-                        "App window list",
-                        "Lists an app's windows when you hover its icon.",
+                        "App window previews",
+                        "Shows an app's windows when you hover over its icon.",
                         Select::new(&self.window_list)
-                            .accessibility_label("App window list")
+                            .accessibility_label("App window previews")
                             .w(px(190.)),
                         p,
                     ))

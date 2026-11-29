@@ -756,7 +756,10 @@ impl TaskbarHider {
         }
         for bar in &current {
             unsafe {
-                let _ = ShowWindow(HWND(bar.hwnd as _), SW_HIDE);
+                let hwnd = HWND(bar.hwnd as _);
+                if IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
         }
         if bars()?.iter().any(|bar| bar.visible) {

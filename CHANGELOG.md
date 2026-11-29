@@ -4,6 +4,13 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 0.10.4 - 2026-11-29
+
+- Switch desktops with Win and the number row or numeric keypad, including remapped keys.
+- Add Shift to the desktop shortcut to move the active window with the switch. Settings now use Alt, Ctrl and Win for the base shortcut.
+- Hover over a dock app to choose between live window previews.
+- Keep the dock's window visibility and Z-order steady during ordinary refreshes.
+
 ## 0.10.3 - 2026-11-21
 
 - Switch desktops with Win plus a number when Win is selected for desktop shortcuts.

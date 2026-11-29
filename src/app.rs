@@ -21,8 +21,8 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::commands::{self, Command, Commands};
 use crate::config::{Config, Position, Theme};
-use crate::dock::desktops;
 use crate::dock::{self, Dock};
+use crate::dock::{desktop_shortcuts, desktops};
 use crate::drag::{self, Payload};
 use crate::files::{self, FileResults, FileSearch};
 use crate::history::History;
@@ -245,7 +245,7 @@ pub fn run() -> Result<()> {
             config,
             config_mtime: Config::modified(),
             registered_hotkey: None,
-            desktop_modifiers: 0,
+            desktop_shortcuts: desktop_shortcuts::Shortcuts::default(),
             desktop_jump: None,
             win_key_hook: None,
             tray_icon: small_icon,
@@ -379,7 +379,7 @@ struct Launcher {
     config_mtime: Option<SystemTime>,
     /// Registered shortcut; may differ from `config.hotkey` if registration fails.
     registered_hotkey: Option<String>,
-    desktop_modifiers: u32,
+    desktop_shortcuts: desktop_shortcuts::Shortcuts,
     desktop_jump: Option<desktops::Jump>,
     win_key_hook: Option<crate::win_key::Hook>,
     tray_icon: HICON,
@@ -521,9 +521,7 @@ impl Launcher {
             return;
         }
         let desktop_modifiers = wisp_settings::desktop_modifiers(&self.config.desktop_shortcut);
-        let wants_win = desktop_modifiers
-            .as_ref()
-            .is_ok_and(|mask| desktops::win_modifiers(*mask) != 0);
+        let wants_win = desktop_modifiers.as_ref().is_ok_and(|mask| *mask & MOD_WIN.0 != 0);
         if (self.config.win_key || wants_win) && self.win_key_hook.is_none() {
             match crate::win_key::Hook::install(self.hwnd) {
                 Ok(hook) => self.win_key_hook = Some(hook),
@@ -540,12 +538,19 @@ impl Launcher {
         let message = match desktop_modifiers {
             // Leave the old hotkeys registered if the Windows key hook failed.
             Ok(_) if wants_win && self.win_key_hook.is_none() => None,
-            Ok(wanted) => desktops::register_shortcuts(self.hwnd, &mut self.desktop_modifiers, wanted)
+            Ok(wanted) => self
+                .desktop_shortcuts
+                .configure(self.hwnd, wanted)
                 .err()
-                .map(|key| {
+                .map(|unavailable| {
+                    let shift = if unavailable.action == desktop_shortcuts::Action::MoveWindow {
+                        "Shift+"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "Windows could not register {}+{key}. Choose other modifiers in Settings → General.",
-                        self.config.desktop_shortcut,
+                        "Windows could not register {shift}{}+{}. Choose other modifiers in Settings → General.",
+                        self.config.desktop_shortcut, unavailable.digit,
                     )
                 }),
             Err(message) => Some(message),
@@ -554,7 +559,7 @@ impl Launcher {
             tray::notify(self.hwnd, "Virtual desktop shortcuts", &message, true);
         }
 
-        let win_desktops = desktops::win_modifiers(self.desktop_modifiers);
+        let win_desktops = self.desktop_shortcuts.win_modifiers();
         if !self.config.win_key && win_desktops == 0 {
             self.win_key_hook = None;
         } else if let Some(hook) = &self.win_key_hook {
@@ -570,10 +575,23 @@ impl Launcher {
             desktops::STEP_NEXT_EXISTING => (index + 1).min(count - 1),
             _ => return,
         };
-        self.go_to_desktop(target);
+        self.go_to_desktop(target, None);
     }
 
-    fn go_to_desktop(&mut self, target: usize) {
+    fn move_active_window_to_desktop(&mut self, target: usize) {
+        let Some(window) = commands::open_windows::Target::capture(unsafe { GetForegroundWindow() }) else {
+            return;
+        };
+        if desktops::coordinates().0 == target {
+            return;
+        }
+        match desktops::move_window(target, &window) {
+            Ok(()) => self.go_to_desktop(target, Some(window)),
+            Err(message) => tray::notify(self.hwnd, "Could not move the active window", &message, true),
+        }
+    }
+
+    fn go_to_desktop(&mut self, target: usize, follow: Option<commands::open_windows::Target>) {
         dock::desktop_popup::clip_existing();
         let now = Instant::now();
         if desktops::coordinates().0 == target || desktops::select_direct(target) {
@@ -582,6 +600,9 @@ impl Launcher {
             jump.retarget(target, now);
         } else {
             self.desktop_jump = Some(desktops::Jump::new(target, now, false));
+        }
+        if let Some(jump) = &mut self.desktop_jump {
+            jump.follow = follow;
         }
         unsafe { SetTimer(Some(self.hwnd), DESKTOP_JUMP_TIMER, 35, None) };
         self.advance_desktop_jump();
@@ -595,6 +616,9 @@ impl Launcher {
                 desktops::Step::Wait => return,
                 desktops::Step::Move(_) | desktops::Step::Create if desktops::send_desktop_key(&step) => return,
                 desktops::Step::Arrived => {
+                    if let Some(window) = jump.follow.take().filter(|window| window.valid()) {
+                        let _ = commands::open_windows::focus(window.hwnd);
+                    }
                     if let Some(dock) = &mut self.dock {
                         dock.desktop_arrived();
                     }
@@ -2645,7 +2669,7 @@ impl Launcher {
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
         }
-        let _ = desktops::register_shortcuts(self.hwnd, &mut self.desktop_modifiers, 0);
+        self.desktop_shortcuts.unregister(self.hwnd);
         let _span = util::perf::Span::new("quit_tray_icon");
         tray::remove(self.hwnd);
     }
@@ -2856,12 +2880,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
         // borrowed, so the dock's own handler above never sees the message.
         WM_NCACTIVATE => return unsafe { DefWindowProcW(hwnd, msg, wparam, LPARAM(-1)) },
         WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
-        WM_HOTKEY if (desktops::HOTKEY_FIRST..desktops::HOTKEY_FIRST + desktops::HOTKEY_COUNT).contains(&wparam.0) => {
-            with_launcher(|l| {
-                // Ignore a queued message from the modifiers that Settings just replaced.
-                if l.desktop_modifiers != 0 && lparam.0 as u32 & 0xf == l.desktop_modifiers {
-                    l.go_to_desktop(wparam.0 - desktops::HOTKEY_FIRST);
-                }
+        WM_HOTKEY if desktop_shortcuts::is_desktop_hotkey(wparam.0) => {
+            with_launcher(|l| match l.desktop_shortcuts.decode(wparam.0, lparam.0 as u32) {
+                Some((desktop_shortcuts::Action::Switch, target)) => l.go_to_desktop(target, None),
+                Some((desktop_shortcuts::Action::MoveWindow, target)) => l.move_active_window_to_desktop(target),
+                None => {}
             });
         }
         WM_DESKTOP_STEP => {

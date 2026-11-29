@@ -1,6 +1,6 @@
 [package]
 name = "wisp"
-version = "0.10.3"
+version = "0.10.4"
 edition = "2024"
 description = "A customizable dock and keyboard launcher for Windows 11"
 license = "MIT"
@@ -28,6 +28,7 @@ toml_edit = "0.23"
 tempfile = "3"
 windows-core = "0.62"
 winvd = "=0.0.49"
+windows-winvd = { package = "windows", version = "=0.58.0", features = ["Win32_Foundation"] }
 windows-collections = "0.3"
 windows-numerics = "0.3"
 

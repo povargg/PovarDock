@@ -3,19 +3,17 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_WIN, RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_D,
-    VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_D, VK_LCONTROL, VK_LEFT, VK_LWIN, VK_MENU, VK_RIGHT, VK_RWIN, VK_SHIFT,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-pub const HOTKEY_FIRST: usize = 101;
-pub const HOTKEY_COUNT: usize = 9;
+use crate::commands::open_windows::Target;
+
 pub const STEP_PREVIOUS: usize = 0;
 pub const STEP_NEXT: usize = 1;
 pub const STEP_NEXT_EXISTING: usize = 2;
@@ -103,26 +101,13 @@ fn guid(id: &[u8]) -> String {
 /// The patched Windows 11 24H2 and later interface can append all missing
 /// desktops without visiting each one along the way.
 pub fn select_direct(target: usize) -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    if !*SUPPORTED.get_or_init(supports_direct_selection) {
+    if !supports_direct_selection() {
         return false;
     }
-    let select = || -> winvd::Result<bool> {
-        let target = target as u32;
-        let mut count = winvd::get_desktop_count()?;
-        while count <= target {
-            winvd::create_desktop()?;
-            let actual = winvd::get_desktop_count()?;
-            if actual <= count {
-                return Ok(false);
-            }
-            count = actual;
-        }
-        winvd::switch_desktop(target)?;
-        Ok(true)
-    };
-    match select() {
-        Ok(selected) => selected,
+    match ensure_desktop(target as u32)
+        .and_then(|()| winvd::switch_desktop(target as u32).map_err(|error| format!("{error:?}")))
+    {
+        Ok(()) => true,
         Err(error) => {
             eprintln!("Desktop manager: {error:?}");
             false
@@ -130,7 +115,46 @@ pub fn select_direct(target: usize) -> bool {
     }
 }
 
+fn ensure_desktop(target: u32) -> Result<(), String> {
+    let describe = |error| format!("{error:?}");
+    let mut count = winvd::get_desktop_count().map_err(describe)?;
+    while count <= target {
+        winvd::create_desktop().map_err(describe)?;
+        let actual = winvd::get_desktop_count().map_err(describe)?;
+        if actual <= count {
+            return Err("Windows did not create the requested desktop.".into());
+        }
+        count = actual;
+    }
+    Ok(())
+}
+
+/// Move the original foreground window before switching to its destination.
+pub fn move_window(target: usize, window: &Target) -> Result<(), String> {
+    if !supports_direct_selection() {
+        return Err("Moving windows requires Windows 11 build 26100.2605 or newer.".into());
+    }
+    let hwnd = windows_winvd::Win32::Foundation::HWND(window.hwnd as _);
+    let is_current = || window.valid() && winvd::is_window_on_current_desktop(hwnd).unwrap_or(false);
+    if !is_current() {
+        return Err("The active window is no longer on this desktop.".into());
+    }
+    if winvd::is_pinned_window(hwnd).unwrap_or(false) || winvd::is_pinned_app(hwnd).unwrap_or(false) {
+        return Err("The active window is already visible on every desktop.".into());
+    }
+    ensure_desktop(target as u32)?;
+    if !is_current() {
+        return Err("The active window is no longer on this desktop.".into());
+    }
+    winvd::move_window_to_desktop(target as u32, &hwnd).map_err(|error| format!("{error:?}"))
+}
+
 fn supports_direct_selection() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(check_desktop_manager_build)
+}
+
+fn check_desktop_manager_build() -> bool {
     // winvd's Explorer interface requires Windows 11 build 26100.2605.
     const WINDOWS_VERSION: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
     let build = reg_string(HKEY_LOCAL_MACHINE, WINDOWS_VERSION, w!("CurrentBuildNumber"))
@@ -177,6 +201,7 @@ pub fn send_desktop_key(step: &Step) -> bool {
                 ki: KEYBDINPUT {
                     wVk: vk,
                     dwFlags: flags,
+                    dwExtraInfo: crate::win_key::INJECTED_INPUT_TAG,
                     ..Default::default()
                 },
             },
@@ -204,6 +229,7 @@ pub struct Jump {
     deadline: Instant,
     pending: Option<((usize, usize), Instant)>,
     direct: bool,
+    pub follow: Option<Target>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -222,6 +248,7 @@ impl Jump {
             deadline: now + Duration::from_secs(if direct { 2 } else { 12 }),
             pending: None,
             direct,
+            follow: None,
         }
     }
 
@@ -229,6 +256,7 @@ impl Jump {
         self.target = target;
         self.deadline = now + Duration::from_secs(12);
         self.direct = false;
+        self.follow = None;
     }
 
     pub fn advance(&mut self, position: (usize, usize), now: Instant, keys_down: bool) -> Step {
@@ -262,56 +290,6 @@ pub fn modifiers_down() -> bool {
     [VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
         .into_iter()
         .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 })
-}
-
-pub fn win_modifiers(modifiers: u32) -> u32 {
-    if modifiers & MOD_WIN.0 != 0 { modifiers } else { 0 }
-}
-
-/// Registers a bank of global shortcuts or restores the previous one if a key
-/// is taken. The keyboard hook handles banks that include the Windows key.
-pub fn register_shortcuts(owner: HWND, registered: &mut u32, wanted: u32) -> Result<(), usize> {
-    if *registered == wanted {
-        return Ok(());
-    }
-    let previous = std::mem::take(registered);
-    if previous != 0 && win_modifiers(previous) == 0 {
-        unregister_shortcuts(owner, HOTKEY_COUNT);
-    }
-    match register_bank(owner, wanted) {
-        Ok(()) => {
-            *registered = wanted;
-            Ok(())
-        }
-        Err(key) => {
-            if register_bank(owner, previous).is_ok() {
-                *registered = previous;
-            }
-            Err(key)
-        }
-    }
-}
-
-fn register_bank(owner: HWND, modifiers: u32) -> Result<(), usize> {
-    if modifiers == 0 || win_modifiers(modifiers) != 0 {
-        return Ok(());
-    }
-    let modifiers = HOT_KEY_MODIFIERS(modifiers) | MOD_NOREPEAT;
-    for index in 0..HOTKEY_COUNT {
-        let id = (HOTKEY_FIRST + index) as i32;
-        let key = u32::from(b'1') + index as u32;
-        if unsafe { RegisterHotKey(Some(owner), id, modifiers, key) }.is_err() {
-            unregister_shortcuts(owner, index);
-            return Err(index + 1);
-        }
-    }
-    Ok(())
-}
-
-fn unregister_shortcuts(owner: HWND, count: usize) {
-    for id in HOTKEY_FIRST..HOTKEY_FIRST + count {
-        let _ = unsafe { UnregisterHotKey(Some(owner), id as i32) };
-    }
 }
 
 fn reg_binary(sub: PCWSTR, value: PCWSTR) -> Vec<u8> {

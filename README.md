@@ -31,10 +31,10 @@ and give the dock a look you like with a color palette or Liquid Glass.
 | Feature | What it gives you |
 | --- | --- |
 | **Keyboard launcher** | Open the launcher with <kbd>Alt</kbd>+<kbd>Space</kbd> to find apps, files, windows, or emoji. You can also run a command, do a calculation, or search the web from there. |
-| **Dock and tray** | Pin your apps in the order you want, switch between windows, and open Jump Lists from the dock. You can move the sections around, choose a display, and keep the dock visible or let it hide. |
+| **Dock and tray** | Pin your apps in the order you want, hover over an app to pick from its window previews, and open Jump Lists from the dock. You can move the sections around, choose a display, and keep the dock visible or let it hide. |
 | **System controls** | The clock, volume, media controls, battery, Wi-Fi, and Bluetooth are right in the dock. Sleep, restart, and shutdown are all in the power menu. |
 | **Themes** | Pick a palette like Gruvbox, Tokyo Night, Nord, Catppuccin, or Rosé Pine and adjust the color and backdrop. With Liquid Glass, you can also tune the rim, refraction, and transparency. |
-| **Virtual desktops** | Use the arrows beside the number or jump straight to a desktop with **Alt + 1–9**. If that desktop is missing, the shortcut creates it and any desktops in between. The right arrow creates the next one when you're on the last desktop. You can change the modifiers in **Settings → General**. |
+| **Virtual desktops** | Use the arrows beside the number or jump straight to a desktop with **Alt + 1–9**. Add **Shift** to take the active window along. If a desktop is missing, the shortcut creates it and any desktops in between. The right arrow creates the next one when you're on the last desktop. You can change the modifiers in **Settings → General**. |
 | **Portable app** | You get the dock, launcher, and settings in one executable. Check for new versions in **Settings → About**. |
 
 > [!NOTE]
