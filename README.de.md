@@ -4,7 +4,7 @@
 
 <h1 align="center">PovarDock</h1>
 
-<p align="center">Ein anpassbares Dock mit Tastatur-Launcher für Windows 11.</p>
+<p align="center">Ein anpassbares Dock und ein App-Launcher für Windows 11</p>
 
 <p align="center">
   <a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <strong>Deutsch</strong>
@@ -22,12 +22,30 @@
   <a href="https://github.com/povargg/PovarDock/releases">Versionshinweise</a>
 </p>
 
-## Was PovarDock kann
+## Grundlegende Informationen zur Anwendung
 
-Apps, Dateien und Emojis lassen sich direkt per Tastatur finden. Mit einem
-Tastenkürzel geht es zum gewünschten virtuellen Desktop. Häufig genutzte Apps
-können im Dock angeheftet werden. Für die Optik stehen Farbschemata und
-Liquid Glass zur Auswahl.
+Die Anwendung wurde entwickelt, um das Standardsuchmenü von Windows 11 zu
+ersetzen und es bequemer und schneller zu machen. Damit kann man nicht nur
+eine Anwendung starten, sondern auch schnell Berechnungen durchführen oder
+die passenden Emojis für eine Nachricht in einem Messenger finden. Auch das
+Dock, seine Farbdesigns und die Tastenkombinationen lassen sich an den
+eigenen Geschmack anpassen. Im Unterschied zur Standardsuche von Windows
+bietet das Dock auch die Möglichkeit, mit der in den Einstellungen
+angegebenen Tastenkombination schnell zwischen virtuellen Desktops zu
+wechseln. Im Vergleich zum standardmäßigen Desktopwechsel in Windows
+funktioniert diese Methode schneller und lässt Wallpaper Engine beim Wechsel
+nicht flackern.
+
+> [!CAUTION]
+> Windows kann die Anwendung als gefährlich einstufen und versuchen, sie zu
+> blockieren. Das könnte damit zusammenhängen, dass die Anwendung auf die
+> Funktion zum Wechseln zwischen virtuellen Desktops zugreift. Wenn das
+> Antivirenprogramm die Datei `povardock-x64.exe` aus dem offiziellen
+> Release blockiert hat, muss diese Datei in den Antivireneinstellungen
+> zugelassen werden, damit die Anwendung richtig funktioniert!
+>
+> P.S. Ich werde versuchen, in nächster Zeit eine Lösung zu finden, aber
+> vorerst ist es leider so, wie es ist.
 
 | Funktion | Was möglich ist |
 | --- | --- |

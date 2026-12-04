@@ -4,7 +4,7 @@
 
 <h1 align="center">PovarDock</h1>
 
-<p align="center">A customizable dock and keyboard launcher for Windows 11.</p>
+<p align="center">A customizable dock and app launcher for Windows 11</p>
 
 <p align="center">
   <strong>English</strong> · <a href="README.ru.md">Русский</a> · <a href="README.de.md">Deutsch</a>
@@ -22,11 +22,26 @@
   <a href="https://github.com/povargg/PovarDock/releases">Release notes</a>
 </p>
 
-## What you can do
+## Basic information about the app
 
-With PovarDock, you can pull up an app, a file, or an emoji from the keyboard
-and jump straight to the desktop you need. Pin the apps you open all the time
-and give the dock a look you like with a color palette or Liquid Glass.
+The app was created to replace the standard Windows 11 search menu and make
+it more convenient and faster, as well as to let you not only launch an app
+but also quickly do calculations or find the emoji you need for a message in
+a messaging app. You can also customize the dock, its color themes, and its
+keyboard shortcuts to suit your tastes. Unlike standard Windows search, the
+dock also lets you switch quickly between desktops using the keyboard
+shortcut specified in the settings. Compared with standard desktop switching
+in Windows, this method is faster and doesn't make Wallpaper Engine flicker
+when switching.
+
+> [!CAUTION]
+> Windows may flag the app as unsafe and try to block it. This may be
+> related to the app's access to virtual desktop switching. If your
+> antivirus has blocked `povardock-x64.exe` from the official release, allow
+> that file in your antivirus settings so the app can work properly!
+>
+> P.S. I'll try to find a solution in the near future, but unfortunately
+> things are as they are for now.
 
 | Feature | What it gives you |
 | --- | --- |
