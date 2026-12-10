@@ -8,12 +8,14 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_ACCESS_LOST;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, Error, s, w};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const RETRY_DELAY: Duration = Duration::from_secs(3);
@@ -338,6 +340,21 @@ pub(super) fn latest(window: HWND, request: Request) -> Option<Arc<Image>> {
     })
 }
 
+pub(super) fn prepared(window: HWND, request: Request) -> Option<Arc<Image>> {
+    SERVICE.with(|slot| {
+        let service = slot.try_borrow().ok()?;
+        let panels = service
+            .as_ref()?
+            .shared
+            .panels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let panel = panels.by_window.get(&(window.0 as isize))?;
+        let image = panel.image.as_ref()?;
+        (panel.request.same_scene(request) && image.pixels == request.lens.pixels).then(|| Arc::clone(image))
+    })
+}
+
 /// Shares a rendered starting frame when the dock and launcher use separate HWNDs.
 pub(super) fn handoff(source: HWND, destination: HWND) {
     if source == destination {
@@ -425,10 +442,33 @@ fn invalidate(window: isize) {
     }
 }
 
-/// Keeps this app's own window out of compatible capture APIs while sampling.
+// PovarDock's own panes are excluded from Desktop Duplication only.
+const WCA_EXCLUDED_FROM_DDA: i32 = 24;
+
+#[repr(C)]
+struct CompositionAttribute {
+    attribute: i32,
+    data: *mut BOOL,
+    size: usize,
+}
+
+type SetCompositionAttribute = unsafe extern "system" fn(HWND, *const CompositionAttribute) -> BOOL;
+type GetCompositionAttribute = unsafe extern "system" fn(HWND, *mut CompositionAttribute) -> BOOL;
+
+impl CompositionAttribute {
+    fn dda_exclusion(value: &mut BOOL) -> Self {
+        Self {
+            attribute: WCA_EXCLUDED_FROM_DDA,
+            data: value,
+            size: size_of::<BOOL>(),
+        }
+    }
+}
+
 struct Exclusion {
     window: HWND,
-    previous: WINDOW_DISPLAY_AFFINITY,
+    set: SetCompositionAttribute,
+    previous: BOOL,
     since: i64,
     preparing_until: Option<Instant>,
     restored: bool,
@@ -437,16 +477,30 @@ struct Exclusion {
 
 impl Exclusion {
     fn start(window: HWND) -> windows::core::Result<Self> {
-        let mut previous = WDA_NONE.0;
+        let mut previous = BOOL(0);
+        let set;
         unsafe {
-            // PovarDock creates these windows with the default affinity. Retain a
-            // different value if the OS exposes one for this window's style.
-            let _ = GetWindowDisplayAffinity(window, &mut previous);
-            SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE)?;
+            let user32 = GetModuleHandleW(w!("user32.dll"))?;
+            let proc = GetProcAddress(user32, s!("SetWindowCompositionAttribute"))
+                .ok_or_else(|| Error::from_hresult(E_NOTIMPL))?;
+            set = std::mem::transmute::<unsafe extern "system" fn() -> isize, SetCompositionAttribute>(proc);
+
+            if let Some(proc) = GetProcAddress(user32, s!("GetWindowCompositionAttribute")) {
+                let get = std::mem::transmute::<unsafe extern "system" fn() -> isize, GetCompositionAttribute>(proc);
+                if !get(window, &mut CompositionAttribute::dda_exclusion(&mut previous)).as_bool() {
+                    // We create these windows with exclusion disabled.
+                    previous = BOOL(0);
+                }
+            }
+            // Only Desktop Duplication should omit our own glass surfaces.
+            if !set(window, &CompositionAttribute::dda_exclusion(&mut BOOL(1))).as_bool() {
+                return Err(Error::from_hresult(E_FAIL));
+            }
         }
         let mut exclusion = Self {
             window,
-            previous: WINDOW_DISPLAY_AFFINITY(previous),
+            set,
+            previous,
             since: 0,
             preparing_until: None,
             restored: false,
@@ -463,16 +517,12 @@ impl Exclusion {
             self.restored = true;
             return true;
         }
-        match unsafe { SetWindowDisplayAffinity(self.window, self.previous) } {
-            Ok(()) => self.restored = true,
-            Err(error) if !self.reported => {
-                eprintln!(
-                    "Liquid Glass could not restore window capture affinity ({:?})",
-                    error.code()
-                );
-                self.reported = true;
-            }
-            Err(_) => {}
+        let mut previous = self.previous;
+        if unsafe { (self.set)(self.window, &CompositionAttribute::dda_exclusion(&mut previous)) }.as_bool() {
+            self.restored = true;
+        } else if !self.reported {
+            eprintln!("Liquid Glass could not restore Desktop Duplication exclusion");
+            self.reported = true;
         }
         self.restored
     }

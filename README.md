@@ -53,7 +53,7 @@ when switching.
 | **Portable app** | You get the dock, launcher, and settings in one executable. Check for new versions in **Settings → About**. |
 
 > [!NOTE]
-> In **Settings → Appearance → Liquid Glass**, turn on **Live refraction** for live blur, lens distortion and color dispersion. While it is on, compatible screen captures omit PovarDock's glass windows. Turn it off to show the dock in streams with Windows Acrylic blur.
+> In **Settings → Appearance → Liquid Glass**, turn on **Live refraction** for live blur, lens distortion and color dispersion. The glass remains visible in screenshot tools that use a capture method other than Desktop Duplication. To include the dock in Desktop Duplication captures, turn off **Live refraction** to use Windows Acrylic blur.
 
 ## Install
 

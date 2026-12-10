@@ -41,6 +41,25 @@ pub enum Position {
     Bottom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileResultPosition {
+    Auto,
+    Above,
+    Below,
+}
+
+impl FileResultPosition {
+    /// Bottom-aligned launcher rows are displayed in reverse screen order.
+    pub fn files_first(self, bottom: bool) -> bool {
+        match self {
+            Self::Auto => false,
+            Self::Above => !bottom,
+            Self::Below => bottom,
+        }
+    }
+}
+
 /// When hovering an app shows its window list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -84,6 +103,7 @@ pub struct Config {
     pub show_recent: bool,
     pub search_url: String,
     pub file_search: bool,
+    pub file_result_position: FileResultPosition,
     pub file_search_exclude: Vec<String>,
     pub file_search_everything: bool,
     pub window_list: WindowListMode,
@@ -211,6 +231,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_result_position_matches_both_launcher_orientations() {
+        let auto = Config::parse("").unwrap().file_result_position;
+        assert_eq!(auto, FileResultPosition::Auto);
+        assert!(!auto.files_first(false));
+        assert!(!auto.files_first(true));
+
+        let above = Config::parse("file_result_position = 'above'")
+            .unwrap()
+            .file_result_position;
+        assert!(above.files_first(false));
+        assert!(!above.files_first(true));
+
+        let below = Config::parse("file_result_position = 'below'")
+            .unwrap()
+            .file_result_position;
+        assert!(!below.files_first(false));
+        assert!(below.files_first(true));
+    }
 
     #[test]
     fn portfolio_themes_load_in_both_modes_with_the_original_config_defaults() {

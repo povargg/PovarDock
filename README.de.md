@@ -58,10 +58,10 @@ nicht flackern.
 
 > [!NOTE]
 > Unter **Settings → Appearance → Liquid Glass → Live refraction** lassen sich
-> Live-Unschärfe, Lichtbrechung und Farbdispersion einschalten. Kompatible
-> Bildschirmaufnahmen blenden Glasfenster in diesem Modus aus. Ohne **Live
-> refraction** bleibt das Dock in der Bildschirmfreigabe sichtbar und nutzt
-> den Unschärfeeffekt von Windows Acrylic.
+> Live-Unschärfe, Lichtbrechung und Farbdispersion einschalten. Auf Screenshots
+> bleibt das Glas sichtbar, wenn das Aufnahmeprogramm eine andere Methode als
+> Desktop Duplication verwendet. Für Aufnahmen mit Desktop Duplication lässt
+> sich **Live refraction** abschalten. Das Dock verwendet dann Windows Acrylic.
 
 ## Installation
 

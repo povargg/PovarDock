@@ -23,6 +23,23 @@ const PREWARM_LEAD_MS: u32 = 200;
 const PREWARM_GRACE_MS: u32 = 100;
 const PREWARM_RETRY_MS: u32 = 16;
 
+#[derive(Debug, PartialEq, Eq)]
+enum HoverChange {
+    Keep,
+    Hide,
+    Open(usize, u32),
+    Retarget(usize),
+}
+
+fn hover_change(current: Option<usize>, next: Option<usize>, shown: bool, live: bool) -> HoverChange {
+    match next {
+        _ if current == next && (next.is_some() || !shown) => HoverChange::Keep,
+        None => HoverChange::Hide,
+        Some(slot) if current.is_some() && shown && live => HoverChange::Retarget(slot),
+        Some(slot) => HoverChange::Open(slot, if shown { 0 } else { TIP_MS }),
+    }
+}
+
 struct Opening {
     show_at: Instant,
 }
@@ -190,7 +207,7 @@ impl Previews {
         Some(self.first + index)
     }
 
-    fn paint(&mut self, dpi: u32, palette: &Palette) -> Result<()> {
+    fn paint(&mut self, dpi: u32, palette: &Palette, prepared: bool) -> Result<()> {
         let Some(layout) = &self.layout else { return Ok(()) };
         let end = self.end(layout);
         let page = layout
@@ -205,6 +222,7 @@ impl Previews {
                 entries: &self.entries[self.first..end],
                 hover: self.hover.map(|index| index - self.first),
                 page: page.as_deref(),
+                prepared,
             },
         )
     }
@@ -229,28 +247,49 @@ impl State {
     pub(super) fn hover_windows(&mut self, slot: Option<usize>) {
         let _ = unsafe { KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER) };
         let slot = slot.filter(|&slot| {
-            self.press.is_none()
+            self.can_preview_windows()
+                && self.press.is_none()
                 && self
                     .item_at(slot)
                     .is_some_and(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))
         });
-        if self.window_previews.slot == slot {
-            return;
-        }
         let shown = unsafe { IsWindowVisible(self.window_previews.hwnd) }.as_bool();
-        self.hide_windows();
-        self.window_previews.slot = slot;
-        if slot.is_some() {
-            self.hide_tip();
-            let delay = if shown { 0 } else { TIP_MS };
-            self.window_previews.opening = Some(Opening::new(Instant::now(), delay));
-            let lead = if self.palette.glass.is_some() {
-                PREWARM_LEAD_MS
-            } else {
-                0
-            };
-            self.arm_windows(delay.saturating_sub(lead));
+        let live = self.palette.glass.is_some();
+        match hover_change(self.window_previews.slot, slot, shown, live) {
+            HoverChange::Keep => {}
+            HoverChange::Hide => self.hide_windows(),
+            HoverChange::Open(slot, delay) => {
+                self.hide_windows();
+                self.hide_tip();
+                self.window_previews.slot = Some(slot);
+                self.window_previews.opening = Some(Opening::new(Instant::now(), delay));
+                let lead = if live { PREWARM_LEAD_MS } else { 0 };
+                self.arm_windows(delay.saturating_sub(lead));
+            }
+            HoverChange::Retarget(slot) => {
+                if self.place_windows(slot).is_none() {
+                    self.hide_windows();
+                    return;
+                }
+                self.window_previews.update_glass_clip(self.dpi, &self.palette);
+                if let Err(error) = self.window_previews.paint(self.dpi, &self.palette, false) {
+                    eprintln!("Dock window previews: {error}");
+                    self.hide_windows();
+                    return;
+                }
+                self.window_previews.update_thumbnails(self.dpi as f32 / 96.0);
+                self.prefetch_jump_list();
+            }
         }
+    }
+
+    fn can_preview_windows(&self) -> bool {
+        !self.window_previews_blocked
+            && self.visible
+            && !self.suspended
+            && !self.fullscreen
+            && self.revealed
+            && self.slide_to <= 0.5
     }
 
     fn arm_windows(&mut self, delay: u32) {
@@ -260,18 +299,20 @@ impl State {
     }
 
     pub(super) fn hide_windows(&mut self) {
-        if self.window_previews.slot.is_some() {
-            // A hidden popup may have a capture request without a WM_SHOWWINDOW to cancel it.
-            crate::glass::stop(self.window_previews.hwnd);
-        }
-        self.window_previews.clear();
+        let previews = &mut self.window_previews;
+        let showing = unsafe { GetWindowLongPtrW(previews.hwnd, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
-            if IsWindowVisible(self.window_previews.hwnd).as_bool() {
-                let _ = ShowWindow(self.window_previews.hwnd, SW_HIDE);
+            if showing {
+                let _ = ShowWindow(previews.hwnd, SW_HIDE);
             }
         }
+        if showing || previews.slot.is_some() {
+            // A hidden popup may have a capture request without a WM_SHOWWINDOW to cancel it.
+            crate::glass::stop(previews.hwnd);
+        }
+        previews.clear();
     }
 
     pub(super) fn leave_windows(&mut self) {
@@ -287,14 +328,18 @@ impl State {
 
     pub(super) fn step_windows(&mut self) {
         let _ = unsafe { KillTimer(Some(self.hwnd), WINDOWS_TIMER) };
-        if self.window_previews.opening.is_none() {
+        let Some(slot) = self
+            .window_previews
+            .slot
+            .filter(|_| self.window_previews.opening.is_some())
+        else {
             return;
-        }
-        if !self.visible || self.suspended || self.fullscreen || !self.revealed || self.slide_to > 0.5 {
+        };
+        if !self.can_preview_windows() {
             self.hide_windows();
             return;
         }
-        let Some(rect) = self.window_previews.rect.or_else(|| self.place_windows()) else {
+        let Some(rect) = self.window_previews.rect.or_else(|| self.place_windows(slot)) else {
             self.hide_windows();
             return;
         };
@@ -319,8 +364,7 @@ impl State {
         self.show_windows();
     }
 
-    fn place_windows(&mut self) -> Option<RECT> {
-        let slot = self.window_previews.slot?;
+    fn place_windows(&mut self, slot: usize) -> Option<RECT> {
         let item = self
             .item_at(slot)
             .filter(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))?;
@@ -356,6 +400,9 @@ impl State {
             ((anchor.left + anchor.right - width) / 2).clamp(info.rcWork.left + gap, info.rcWork.right - gap - width);
         let top = anchor.top - gap - height;
         let previews = &mut self.window_previews;
+        let no_size = previews
+            .rect
+            .is_some_and(|rect| rect.right - rect.left == width && rect.bottom - rect.top == height);
         let mut client = RECT::default();
         let mut origin = POINT::default();
         unsafe {
@@ -366,7 +413,7 @@ impl State {
                 top,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                SWP_NOACTIVATE | SWP_NOZORDER | if no_size { SWP_NOSIZE } else { SET_WINDOW_POS_FLAGS(0) },
             )
             .ok()?;
             GetClientRect(previews.hwnd, &mut client).ok()?;
@@ -381,16 +428,24 @@ impl State {
             right: origin.x + client.right,
             bottom: origin.y + client.bottom,
         };
+        previews.slot = Some(slot);
         previews.rect = Some(rect);
         previews.entries = entries;
         previews.layout = Some(layout);
+        previews.first = 0;
+        previews.hover = None;
         Some(rect)
     }
 
     fn show_windows(&mut self) {
         self.hide_tip();
         let previews = &mut self.window_previews;
-        previews.opening = None;
+        previews.update_thumbnails(self.dpi as f32 / 96.0);
+        if let Err(error) = previews.paint(self.dpi, &self.palette, true) {
+            eprintln!("Dock window previews: {error}");
+            self.hide_windows();
+            return;
+        }
         let placed = unsafe {
             SetWindowPos(
                 previews.hwnd,
@@ -406,7 +461,14 @@ impl State {
             self.hide_windows();
             return;
         }
-        previews.update_thumbnails(self.dpi as f32 / 96.0);
+        previews.opening = None;
+        // A Direct2D HWND target may defer presentation while the window is hidden.
+        if let Err(error) = previews.paint(self.dpi, &self.palette, false) {
+            eprintln!("Dock window previews: {error}");
+            self.hide_windows();
+            return;
+        }
+        let _ = unsafe { InvalidateRect(Some(previews.hwnd), None, false) };
         if previews.name_hook.is_invalid() {
             previews.name_hook = unsafe {
                 SetWinEventHook(
@@ -514,7 +576,9 @@ pub(super) fn message(cell: &StateCell, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 dpi,
                 ..
             } = &mut *state;
-            if let Err(error) = window_previews.paint(*dpi, palette) {
+            if unsafe { IsWindowVisible(hwnd) }.as_bool()
+                && let Err(error) = window_previews.paint(*dpi, palette, false)
+            {
                 eprintln!("Dock window previews: {error}");
             }
             let _ = unsafe { EndPaint(hwnd, &paint) };
@@ -537,6 +601,26 @@ mod tests {
     use windows::core::w;
 
     #[test]
+    fn a_visible_live_preview_retargets_without_opening_again() {
+        assert_eq!(hover_change(Some(1), Some(2), true, true), HoverChange::Retarget(2));
+        assert_eq!(hover_change(Some(2), Some(2), true, true), HoverChange::Keep);
+        assert_eq!(hover_change(Some(2), Some(1), true, true), HoverChange::Retarget(1));
+        assert_eq!(hover_change(Some(2), Some(3), true, false), HoverChange::Open(3, 0));
+    }
+
+    #[test]
+    fn cancellation_clears_a_pending_or_visible_preview() {
+        assert_eq!(hover_change(Some(1), None, false, true), HoverChange::Hide);
+        assert_eq!(hover_change(Some(1), None, true, true), HoverChange::Hide);
+        assert_eq!(hover_change(None, None, true, true), HoverChange::Hide);
+        assert_eq!(hover_change(None, None, false, true), HoverChange::Keep);
+        assert_eq!(
+            hover_change(Some(1), Some(2), false, true),
+            HoverChange::Open(2, TIP_MS)
+        );
+    }
+
+    #[test]
     fn preview_opening_honors_hover_delay_and_bounds_glass_wait() {
         let opened = Instant::now();
         let opening = Opening::new(opened, TIP_MS);
@@ -553,7 +637,7 @@ mod tests {
     struct TestWindow(HWND);
 
     impl TestWindow {
-        fn new(title: windows::core::PCWSTR) -> Self {
+        fn new(title: windows::core::PCWSTR, visible: bool) -> Self {
             let hwnd = unsafe {
                 CreateWindowExW(
                     WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -571,8 +655,8 @@ mod tests {
                 )
             }
             .expect("create a top-level test window");
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if visible {
+                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
             }
             Self(hwnd)
         }
@@ -587,9 +671,9 @@ mod tests {
     #[test]
     #[ignore = "requires Windows DWM and a window station"]
     fn registers_two_live_dwm_thumbnails_and_releases_both() {
-        let first = TestWindow::new(w!("Preview source A"));
-        let second = TestWindow::new(w!("Preview source B"));
-        let popup = TestWindow::new(w!("Preview destination"));
+        let first = TestWindow::new(w!("Preview source A"), true);
+        let second = TestWindow::new(w!("Preview source B"), true);
+        let popup = TestWindow::new(w!("Preview destination"), false);
         let left = RECT {
             left: 6,
             top: 24,
@@ -604,6 +688,7 @@ mod tests {
         };
         let a = Thumbnail::register(popup.0, first.0, left).expect("first thumbnail");
         let b = Thumbnail::register(popup.0, second.0, right).expect("second thumbnail");
+        assert!(!unsafe { IsWindowVisible(popup.0) }.as_bool());
         let handles = [a.0, b.0];
         assert_ne!(handles[0], handles[1]);
         drop((a, b));

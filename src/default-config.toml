@@ -47,6 +47,10 @@ search_url = "https://www.google.com/search?q={query}"
 # Search file names.
 file_search = true
 
+# Where file matches appear relative to app matches: "above", "below", or
+# "auto" (app matches closest to the search box).
+file_result_position = "auto"
+
 # Search with Everything (voidtools) when it's running: every drive, and words
 # anywhere in names. Otherwise, and with false, use the Windows Search index.
 file_search_everything = true

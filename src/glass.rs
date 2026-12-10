@@ -67,26 +67,39 @@ struct WindowClip {
     diameter: i32,
 }
 
+impl WindowClip {
+    fn new(size: [i32; 2], dpi: f32, radius: f32) -> Option<Self> {
+        let short_side = size[0].min(size[1]);
+        if short_side <= 0 {
+            return None;
+        }
+        let diameter = (radius * 2.0 * dpi / 96.0).round() as i32;
+        Some(Self {
+            size,
+            diameter: diameter.clamp(0, short_side),
+        })
+    }
+}
+
 thread_local! {
     // The launcher and bottom dock can share an HWND.
     static WINDOW_CLIPS: RefCell<HashMap<isize, WindowClip>> = RefCell::new(HashMap::new());
 }
 
-pub(crate) fn window_clip_matches(window: HWND, size: [i32; 2]) -> bool {
+pub(crate) fn window_clip_matches(window: HWND, size: [i32; 2], dpi: f32, radius: f32) -> bool {
+    let Some(expected) = WindowClip::new(size, dpi, radius) else {
+        return false;
+    };
     WINDOW_CLIPS.with(|clips| {
         clips
             .borrow()
             .get(&(window.0 as isize))
-            .is_some_and(|clip| clip.size == size)
+            .is_some_and(|clip| *clip == expected)
     })
 }
 
 pub(crate) fn set_window_clip(window: HWND, clip: Option<([i32; 2], u32, f32)>) -> bool {
-    let clip = clip.and_then(|(size, dpi, radius)| {
-        let diameter = (radius * 2.0 * dpi as f32 / 96.0).round() as i32;
-        let diameter = diameter.clamp(0, size[0].min(size[1]).max(0));
-        (size[0] > 0 && size[1] > 0).then_some(WindowClip { size, diameter })
-    });
+    let clip = clip.and_then(|(size, dpi, radius)| WindowClip::new(size, dpi as f32, radius));
     let key = window.0 as isize;
     if WINDOW_CLIPS.with(|clips| clips.borrow().get(&key).copied()) == clip {
         return true;
@@ -169,7 +182,9 @@ impl Cache {
             return false;
         }
         let window = unsafe { rt.GetHwnd() };
-        let Some(request) = request_for(window, rt, style, radius, tint, anchor) else {
+        let Some(request) = request_for(window, rt, style, radius, tint, anchor)
+            .filter(|_| unsafe { IsWindowVisible(window) }.as_bool())
+        else {
             stop(window);
             self.bitmap = None;
             return false;
@@ -178,20 +193,45 @@ impl Cache {
             self.bitmap = None;
             return false;
         };
+        if self.draw_image(rt, image) {
+            self.retry_at = None;
+            true
+        } else {
+            stop(window);
+            self.bitmap = None;
+            self.retry_at = Some(Instant::now() + Duration::from_millis(u64::from(RETRY_MS)));
+            let _ = unsafe { SetTimer(Some(window), REPAINT_TIMER, RETRY_MS, Some(retry_paint)) };
+            false
+        }
+    }
+
+    /// Paint a prewarmed popup before showing its HWND. The hidden paint
+    /// consumes an exact prepared frame without changing its capture lease.
+    pub fn paint_prepared(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        style: Option<Style>,
+        radius: f32,
+        tint: D2D1_COLOR_F,
+        anchor: Option<RECT>,
+    ) -> bool {
+        let window = unsafe { rt.GetHwnd() };
+        let image = style
+            .and_then(|style| request_for(window, rt, style, radius, tint, anchor))
+            .and_then(|request| desktop::prepared(window, request));
+        image.is_some_and(|image| self.draw_image(rt, image))
+    }
+
+    fn draw_image(&mut self, rt: &ID2D1HwndRenderTarget, image: Arc<desktop::Image>) -> bool {
         if !self
             .bitmap
             .as_ref()
             .is_some_and(|(current, _)| Arc::ptr_eq(current, &image))
         {
             let Some(bitmap) = self.upload(rt, &image) else {
-                stop(window);
-                self.bitmap = None;
-                self.retry_at = Some(Instant::now() + Duration::from_millis(u64::from(RETRY_MS)));
-                let _ = unsafe { SetTimer(Some(window), REPAINT_TIMER, RETRY_MS, Some(retry_paint)) };
                 return false;
             };
             self.bitmap = Some((image, bitmap));
-            self.retry_at = None;
         }
         let Some((_, bitmap)) = &self.bitmap else { return false };
         let size = unsafe { rt.GetSize() };
@@ -254,9 +294,6 @@ fn request_for(
     tint: D2D1_COLOR_F,
     anchor: Option<RECT>,
 ) -> Option<desktop::Request> {
-    if !unsafe { IsWindowVisible(window) }.as_bool() {
-        return None;
-    }
     let (rect, bounds) = if let Some(rect) = anchor {
         (rect, desktop::Bounds::Fixed)
     } else {
@@ -292,7 +329,7 @@ fn request_at(
     }
     // Let the exact HWND region supply the silhouette. Compositing a second
     // alpha edge inside it leaves gaps between the two pixel masks.
-    let native_clip = window_clip_matches(window, [width, height]);
+    let native_clip = window_clip_matches(window, [width, height], dpi, radius);
     Some(desktop::Request {
         monitor: monitor.0 as isize,
         rect,

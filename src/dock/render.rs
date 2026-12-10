@@ -159,6 +159,7 @@ pub(super) struct WindowPreviews<'a> {
     pub entries: &'a [super::window_previews::Entry],
     pub hover: Option<usize>,
     pub page: Option<&'a str>,
+    pub prepared: bool,
 }
 
 fn create_formats(dw: &IDWriteFactory, text: PCWSTR, display: PCWSTR, icons: PCWSTR, scale: f32) -> Result<Formats> {
@@ -397,7 +398,18 @@ impl Renderer {
     /// Draws the cards underneath the thumbnails composed by DWM.
     pub fn draw_windows(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, frame: WindowPreviews<'_>) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, BACKGROUND_RADIUS, None);
+            if frame.prepared {
+                crate::theme::paint_prepared_background(
+                    &target.rt,
+                    &target.brush,
+                    palette,
+                    BACKGROUND_RADIUS,
+                    &mut target.glass,
+                    None,
+                );
+            } else {
+                background(target, palette, BACKGROUND_RADIUS, None);
+            }
             let dip_rect = |area: RECT| rect(area.left as f32, area.top as f32, area.right as f32, area.bottom as f32);
             for (index, entry) in frame.entries.iter().enumerate() {
                 let card = dip_rect(frame.layout.card(index));

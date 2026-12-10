@@ -429,6 +429,7 @@ struct State {
     renderer: render::Renderer,
     dpi: u32,
     hover: Option<usize>,
+    window_previews_blocked: bool,
     visible: bool,
     fullscreen: bool,
     scheduled: bool,
@@ -756,6 +757,7 @@ impl Dock {
             renderer: render::Renderer::new()?,
             dpi: 96,
             hover: None,
+            window_previews_blocked: false,
             visible: false,
             fullscreen: false,
             scheduled: false,
@@ -1168,6 +1170,15 @@ impl Dock {
             .map_or(render::BACKGROUND_RADIUS, |state| state.effective_corner_radius())
     }
 
+    pub fn set_window_previews_blocked(&self, blocked: bool) {
+        self.update(Some("window_previews_blocked"), move |state| {
+            state.window_previews_blocked = blocked;
+            if blocked {
+                state.hide_windows();
+            }
+        });
+    }
+
     /// Call after index or icon batches.
     pub fn set_apps(&mut self, apps: &[AppEntry], icons: &HashMap<String, Arc<IconPixels>>) {
         // Usually the state is free: update it from the borrowed lists, and
@@ -1512,7 +1523,7 @@ impl State {
         }
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.power_popup, self.tip, self.window_previews.hwnd] {
-            crate::theme::apply_backdrop(hwnd, key, true);
+            crate::theme::apply_backdrop(hwnd, key, hwnd == self.window_previews.hwnd);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -3917,6 +3928,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 /// The flyout and the tooltip, which share the dock's state.
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     crate::glass::window_message(hwnd, msg, wp);
+    // SetWindowPos sends these while the dock still holds its state borrow.
+    if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        return LRESULT(0);
+    }
+    if msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
     unsafe {
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
         if let Some(cell) = pointer.as_ref() {
@@ -3947,12 +3965,6 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
         if msg == WM_NCCREATE {
             let create = &*(lp.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
-        }
-        if msg == WM_NCCALCSIZE && wp.0 != 0 {
-            return LRESULT(0);
-        }
-        if msg == WM_ERASEBKGND {
-            return LRESULT(1);
         }
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
         let Some(cell) = pointer.as_ref() else {

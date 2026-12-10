@@ -35,6 +35,7 @@ pub struct Config {
     pub show_recent: bool,
     pub search_url: String,
     pub file_search: bool,
+    pub file_result_position: String,
     pub file_search_exclude: Vec<String>,
     pub file_search_everything: bool,
     pub position: String,
@@ -94,6 +95,12 @@ impl Config {
         choice(&position, &["center", "bottom"], "position")?;
         let window_list = string("window_list")?;
         choice(&window_list, &["always", "multiple", "off"], "window_list")?;
+        let file_result_position = string("file_result_position")?;
+        choice(
+            &file_result_position,
+            &["auto", "above", "below"],
+            "file_result_position",
+        )?;
         let dock_icon_size = get("dock_icon_size")
             .as_integer()
             .filter(|value| *value >= 0)
@@ -149,6 +156,7 @@ impl Config {
             show_recent: boolean("show_recent")?,
             search_url: string("search_url")?,
             file_search: boolean("file_search")?,
+            file_result_position,
             file_search_exclude,
             file_search_everything: boolean("file_search_everything")?,
             position,
@@ -334,6 +342,11 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         }
         "win_key" | "check_for_updates" | "glass_live" => {}
         "search_url" => validate_url(value.as_str().ok_or("Search URL must be text.")?)?,
+        "file_result_position" => choice(
+            value.as_str().ok_or("File result position must be text.")?,
+            &["auto", "above", "below"],
+            key,
+        )?,
         "max_results" if !value.as_integer().is_some_and(|value| (1..=20).contains(&value)) => {
             return Err("Choose between 1 and 20 results.".into());
         }
@@ -643,6 +656,26 @@ mod tests {
         assert!(!store.set("win_key", false.into()).unwrap().win_key);
         assert!(store.set("win_key", "true".into()).is_err());
         assert!(std::fs::read_to_string(&store.path).unwrap().contains("# keep me"));
+    }
+
+    #[test]
+    fn file_result_position_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        std::fs::write(&store.path, "# Keep my comment\nshow_recent = false\n").unwrap();
+        assert_eq!(store.load().unwrap().file_result_position, "auto");
+        for value in ["above", "below", "auto"] {
+            store.set("file_result_position", value.into()).unwrap();
+            let config = store.load().unwrap();
+            assert_eq!(config.file_result_position, value);
+            assert!(!config.show_recent);
+        }
+        assert!(store.set("file_result_position", "left".into()).is_err());
+        assert!(
+            std::fs::read_to_string(&store.path)
+                .unwrap()
+                .contains("# Keep my comment")
+        );
     }
 
     #[test]

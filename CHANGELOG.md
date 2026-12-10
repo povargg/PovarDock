@@ -2,6 +2,13 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
+## 0.10.6 - 2026-12-10
+
+- Close hover previews as soon as Search opens and keep the glass surface ready when moving between app icons.
+- Clip Live Liquid Glass to the dock and Search outlines without a second Windows backdrop.
+- Show Live Liquid Glass in compatible screenshots. Only Desktop Duplication omits the glass while PovarDock samples the backdrop.
+- Choose whether file results appear above or below app matches in Search.
+
 ## 0.10.5 - 2026-12-10
 
 - Added opt-in Liquid Glass refraction with live background blur, color dispersion and a screen-sharing mode that uses Windows Acrylic.

@@ -1,6 +1,6 @@
 [package]
 name = "wisp"
-version = "0.10.5"
+version = "0.10.6"
 edition = "2024"
 description = "A customizable dock and keyboard launcher for Windows 11"
 license = "MIT"

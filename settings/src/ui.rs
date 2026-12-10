@@ -29,6 +29,8 @@ const APP_ICON: &[u8] = include_bytes!("../../assets/povardock-icon.png");
 /// Config values and the labels the dropdowns show for them.
 const THEMES: [(&str, &str); 3] = [("system", "System"), ("dark", "Dark"), ("light", "Light")];
 const BACKDROPS: [(&str, &str); 3] = [("acrylic", "Acrylic"), ("mica", "Mica"), ("solid", "Solid")];
+const FILE_RESULT_POSITIONS: [(&str, &str); 3] =
+    [("auto", "Automatic"), ("above", "Above apps"), ("below", "Below apps")];
 const WINDOW_LISTS: [(&str, &str); 3] = [
     ("multiple", "Only for multiple windows"),
     ("always", "Always"),
@@ -119,6 +121,7 @@ pub struct Settings {
     glass: [Entity<SliderState>; GLASS_CONTROLS.len()],
     backdrop: Entity<Choices>,
     window_list: Entity<Choices>,
+    file_result_position: Entity<Choices>,
     dock_screen: Entity<SelectState<SearchableVec<SharedString>>>,
     /// The values behind `dock_screen`'s labels.
     screen_values: Vec<String>,
@@ -308,6 +311,14 @@ impl Settings {
                 cx,
             )
         });
+        let file_result_position = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(labels(&FILE_RESULT_POSITIONS)),
+                index_of(&FILE_RESULT_POSITIONS, &config.file_result_position),
+                window,
+                cx,
+            )
+        });
         let (screen_values, screen_labels) = screen_choices(&config.dock_screen);
         let dock_screen = cx.new(|cx| {
             SelectState::new(
@@ -442,6 +453,14 @@ impl Settings {
             }
         })
         .detach();
+        cx.subscribe_in(&file_result_position, window, |this, _, event, window, cx| {
+            if let SelectEvent::Confirm(Some(label)) = event
+                && let Some(value) = value_of(&FILE_RESULT_POSITIONS, label)
+            {
+                this.save("file_result_position", value.into(), window, cx);
+            }
+        })
+        .detach();
         cx.subscribe_in(&dock_screen, window, |this, state, event, window, cx| {
             if let SelectEvent::Confirm(Some(_)) = event
                 && let Some(index) = state.read(cx).selected_index(cx)
@@ -516,6 +535,7 @@ impl Settings {
             glass,
             backdrop,
             window_list,
+            file_result_position,
             dock_screen,
             screen_values,
             results,
@@ -785,6 +805,10 @@ impl Settings {
                 let window_list = index_of(&WINDOW_LISTS, &self.config.window_list);
                 self.window_list
                     .update(cx, |state, cx| state.set_selected_index(window_list, window, cx));
+                let file_result_position = index_of(&FILE_RESULT_POSITIONS, &self.config.file_result_position);
+                self.file_result_position.update(cx, |state, cx| {
+                    state.set_selected_index(file_result_position, window, cx)
+                });
                 // Screens may have come or gone since Settings opened.
                 let (values, labels) = screen_choices(&self.config.dock_screen);
                 let screen = screen_index(&values, &self.config.dock_screen);
@@ -1426,7 +1450,7 @@ impl Settings {
                         group(p)
                             .child(row(
                                 "Live refraction",
-                                "Keeps desktop frames in memory for live optics. Turn it off to use Windows blur, with the dock visible in screen shares.",
+                                "Uses Desktop Duplication for live optics. Turn it off to show the dock in captures that use Desktop Duplication.",
                                 Switch::new("glass-live")
                                     .checked(self.config.glass_live)
                                     .accessibility_label("Live refraction")
@@ -1565,6 +1589,15 @@ impl Settings {
                             .on_change(cx.listener(|this, enabled: &bool, window, cx| {
                                 this.save("file_search_everything", (*enabled).into(), window, cx);
                             })),
+                        p,
+                    ))
+                    .child(divider(p))
+                    .child(row(
+                        "File results",
+                        "Automatic keeps app matches closest to the search box.",
+                        Select::new(&self.file_result_position)
+                            .accessibility_label("File result position")
+                            .w(px(150.)),
                         p,
                     ))
                     .child(divider(p))

@@ -201,10 +201,17 @@ impl ResultItem {
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileScope<'a> {
     None,
-    /// Files appear after apps.
+    /// Search for both files and apps.
     Mixed(&'a str),
     /// The query starts with `?`: files only.
     Only(&'a str),
+}
+
+/// Place matches before the web fallback and optionally before the first app.
+pub fn file_result_insertion_index(base: &[ResultItem], files_first: bool) -> usize {
+    base.iter()
+        .position(|result| result.kind == Kind::Web || (files_first && result.kind == Kind::App))
+        .unwrap_or(base.len())
 }
 
 impl<'a> FileScope<'a> {
@@ -563,6 +570,19 @@ mod tests {
             id: name.into(),
             path: None,
         }
+    }
+
+    #[test]
+    fn file_result_position_preserves_priority_rows_and_web_fallback() {
+        let rows =
+            [Kind::Command, Kind::App, Kind::App, Kind::Web].map(|kind| ResultItem::new(kind, "", "", Action::None));
+        assert_eq!(file_result_insertion_index(&rows, true), 1);
+        assert_eq!(file_result_insertion_index(&rows, false), 3);
+
+        let web_only = &rows[3..];
+        assert_eq!(file_result_insertion_index(web_only, true), 0);
+        assert_eq!(file_result_insertion_index(web_only, false), 0);
+        assert_eq!(file_result_insertion_index(&[], true), 0);
     }
 
     #[test]

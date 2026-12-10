@@ -55,9 +55,10 @@
 
 > [!NOTE]
 > Живое размытие, преломление и дисперсию можно включить через **Settings →
-> Appearance → Liquid Glass → Live refraction**. В этом режиме окна со стеклом
-> скрыты в совместимых средствах захвата экрана. Для трансляций можно выключить
-> **Live refraction**, чтобы док был виден с системным размытием Windows Acrylic.
+> Appearance → Liquid Glass → Live refraction**. Стекло видно на снимках,
+> сделанных способами захвата, отличными от Desktop Duplication. Для захвата
+> через Desktop Duplication можно выключить **Live refraction** и использовать
+> системное размытие Windows Acrylic.
 
 ## Установка
 

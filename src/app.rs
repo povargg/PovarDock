@@ -729,6 +729,8 @@ impl Launcher {
         let file_search_changed = config.file_search != self.config.file_search
             || config.file_search_everything != self.config.file_search_everything
             || config.file_search_exclude != self.config.file_search_exclude;
+        let file_order_changed =
+            config.file_result_position != self.config.file_result_position || config.position != self.config.position;
         if self.pending_show.is_some() {
             self.hide();
         }
@@ -740,9 +742,9 @@ impl Launcher {
         // Search files again with the new settings.
         if file_search_changed {
             self.file_query = None;
-            if self.visible {
-                self.update_results();
-            }
+        }
+        if self.visible && (file_search_changed || file_order_changed) {
+            self.update_results();
         }
     }
 
@@ -973,6 +975,9 @@ impl Launcher {
             self.indexer.rescan();
             self.last_scan = Instant::now();
         }
+        if let Some(dock) = &self.dock {
+            dock.set_window_previews_blocked(true);
+        }
         // Selecting the previous query lets the user replace it by typing.
         let should_morph =
             self.unified() && (self.morph.is_some() || self.dock.as_ref().is_some_and(Dock::mostly_visible));
@@ -1129,6 +1134,9 @@ impl Launcher {
         self.outline = None;
         self.apply_theme();
         self.set_collapsed_style(true);
+        if let Some(dock) = &self.dock {
+            dock.set_window_previews_blocked(false);
+        }
         if let Some(dock) = &mut self.dock
             && !self.taskbar.as_ref().is_some_and(TaskbarWorker::is_peeking)
         {
@@ -1432,6 +1440,7 @@ impl Launcher {
             }
             if let Some(dock) = &mut self.dock {
                 dock.resume();
+                dock.set_window_previews_blocked(false);
             }
         }
     }
@@ -1596,9 +1605,10 @@ impl Launcher {
                 self.file_query = None;
                 self.file_results.clear();
             }
-            // Keep the previous file results until the new ones arrive, so the
-            // results below the apps don't flicker on each keystroke.
             Some(query) if self.file_query.as_deref() != Some(query) => {
+                // Cached hits belong to the previous query and can become the
+                // first selectable result when files are shown before apps.
+                self.file_results.clear();
                 let exclude = Arc::from(self.config.file_search_exclude.as_slice());
                 self.file_search
                     .search(query, limit, exclude, self.config.file_search_everything);
@@ -1616,16 +1626,18 @@ impl Launcher {
         self.invalidate();
     }
 
-    /// Rebuilds `results` from `base_results` and `file_results`.
-    fn merge_results(&mut self) {
-        let base = std::mem::take(&mut self.base_results);
-        let web = base.iter().position(|r| r.kind == Kind::Web).unwrap_or(base.len());
-        self.results = Vec::with_capacity(base.len() + self.file_results.len());
-        self.results.extend(base[..web].iter().cloned());
+    /// Rebuilds `results` and returns the first file row's index.
+    fn merge_results(&mut self) -> usize {
+        let files_first = self.config.file_result_position.files_first(self.bottom());
+        let base = &self.base_results;
+        let insertion = search::file_result_insertion_index(base, files_first);
+        self.results.clear();
+        self.results.reserve(base.len() + self.file_results.len());
+        self.results.extend(base[..insertion].iter().cloned());
         self.results.extend(self.file_results.iter().cloned());
-        self.results.extend(base[web..].iter().cloned());
-        self.base_results = base;
+        self.results.extend(base[insertion..].iter().cloned());
         capture::limit_rows(&mut self.results);
+        insertion
     }
 
     /// File icons are cached per program or shortcut, so a long session of
@@ -1660,15 +1672,16 @@ impl Launcher {
         };
 
         let rows_before = self.window_rows();
-        // Keep the web search result selected only if the user selected it.
-        // When it is the first result, the top result stays selected instead.
-        let web_selected = self.selected > 0 && self.results.get(self.selected).is_some_and(|r| r.kind == Kind::Web);
+        let previous_file_count = self.file_results.len();
         self.file_results = hits.into_iter().map(search::file_result).collect();
-        self.merge_results();
-        if web_selected {
-            self.selected = self.results.iter().position(|r| r.kind == Kind::Web).unwrap_or(0);
+        let insertion = self.merge_results();
+        // Keep the initial selection at row zero and preserve an explicitly
+        // selected app or web row when the file block changes size.
+        if self.selected > 0 && self.selected >= insertion + previous_file_count {
+            self.selected = self.selected - previous_file_count + self.file_results.len();
         }
         self.selected = self.selected.min(self.results.len().saturating_sub(1));
+        self.scroll = self.scroll.min(self.results.len().saturating_sub(self.visible_rows()));
         self.move_selection(0, false);
         if self.window_rows() != rows_before {
             self.apply_size();

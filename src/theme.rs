@@ -102,6 +102,8 @@ fn over(below: D2D1_COLOR_F, rgb: u32, alpha: f32) -> D2D1_COLOR_F {
 #[derive(Clone, Copy, PartialEq)]
 enum Accent {
     Off,
+    /// Lets Direct2D supply the material inside our own window region.
+    Transparent,
     /// The tint alone. Cheap enough to redraw on every frame of a resize.
     Tint,
     /// The tint over a blur of what is behind the surface.
@@ -308,17 +310,18 @@ fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, pa
         let set: unsafe extern "system" fn(windows::Win32::Foundation::HWND, *mut Attribute) -> BOOL =
             std::mem::transmute(proc);
         let alpha = (palette.acrylic_tint.a * 255.0).round() as u32;
+        let tint = alpha << 24
+            | ((palette.acrylic_tint.b * 255.0) as u32) << 16
+            | ((palette.acrylic_tint.g * 255.0) as u32) << 8
+            | (palette.acrylic_tint.r * 255.0) as u32;
         let mut accent = Policy {
             state: match accent {
                 Accent::Off => 0,
-                Accent::Tint => 2,
+                Accent::Transparent | Accent::Tint => 2,
                 Accent::Blur => 4,
             },
             flags: 2,
-            tint: alpha << 24
-                | ((palette.acrylic_tint.b * 255.0) as u32) << 16
-                | ((palette.acrylic_tint.g * 255.0) as u32) << 8
-                | (palette.acrylic_tint.r * 255.0) as u32,
+            tint: if accent == Accent::Transparent { 0 } else { tint },
             animation: 0,
         };
         let mut attribute = Attribute {
@@ -333,7 +336,11 @@ fn composition_accent(hwnd: windows::Win32::Foundation::HWND, accent: Accent, pa
 /// One material policy for launcher, dock and its owned popups. Persistent
 /// acrylic uses composition blur because DWM's system material falls back
 /// to solid when the nonactivating dock is inactive.
-pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, material: MaterialKey, persistent: bool) -> Palette {
+pub fn apply_backdrop(
+    hwnd: windows::Win32::Foundation::HWND,
+    material: MaterialKey,
+    uses_window_region: bool,
+) -> Palette {
     use windows::Win32::Graphics::Dwm::*;
     use windows::Win32::UI::Controls::MARGINS;
     let backdrop = material.backdrop;
@@ -343,6 +350,7 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, material: Material
     };
     let translucent = backdrop != Backdrop::Solid && material.transparency;
     let mut palette = Palette::for_material(material_key, translucent);
+    let shaped_live_glass = palette.glass.is_some() && uses_window_region;
     if palette.glass.is_none() {
         glass::stop(hwnd);
     }
@@ -351,30 +359,25 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, material: Material
     unsafe {
         let set = |attr, value: i32| DwmSetWindowAttribute(hwnd, attr, (&value as *const i32).cast(), 4);
         let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(caption_dark));
-        let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
+        let _ = set(
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            if shaped_live_glass {
+                DWMWCP_DONOTROUND.0
+            } else {
+                DWMWCP_ROUND.0
+            },
+        );
         let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
-        let accent = persistent && backdrop == Backdrop::Acrylic && translucent;
-        let material = if !translucent || accent {
-            DWMSBT_NONE
+        let accent = backdrop == Backdrop::Acrylic && translucent;
+        let material = if translucent && !shaped_live_glass && backdrop == Backdrop::Mica {
+            DWMSBT_MAINWINDOW
         } else {
-            match backdrop {
-                Backdrop::Acrylic => DWMSBT_TRANSIENTWINDOW,
-                Backdrop::Mica => DWMSBT_MAINWINDOW,
-                Backdrop::Solid => DWMSBT_NONE,
-            }
+            DWMSBT_NONE
         };
         {
             use windows::Win32::UI::WindowsAndMessaging::*;
             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            SetWindowLongPtrW(
-                hwnd,
-                GWL_STYLE,
-                if persistent {
-                    style & !(WS_CAPTION.0 as isize)
-                } else {
-                    style | WS_CAPTION.0 as isize
-                },
-            );
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_CAPTION.0 as isize));
             let _ = SetWindowPos(
                 hwnd,
                 None,
@@ -386,21 +389,22 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, material: Material
             );
         }
         let system = set(DWMWA_SYSTEMBACKDROP_TYPE, material.0).is_ok();
-        let _ = DwmExtendFrameIntoClientArea(
-            hwnd,
-            &MARGINS {
-                cxLeftWidth: if persistent { 0 } else { -1 },
-                cxRightWidth: if persistent { 0 } else { -1 },
-                cyTopHeight: if persistent { 0 } else { -1 },
-                cyBottomHeight: if persistent { 0 } else { -1 },
-            },
-        );
-        if !persistent {
-            let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, None, false);
-        }
-        let accent = accent || !system && backdrop == Backdrop::Acrylic && translucent;
-        let composition = composition_accent(hwnd, if accent { Accent::Blur } else { Accent::Off }, &palette);
-        let applied = if accent { composition } else { system };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+        // Acrylic and automatic DWM corners can extend outside an HWND's
+        // rounded region. On live glass the bitmap supplies the whole material.
+        let policy = if shaped_live_glass {
+            Accent::Transparent
+        } else if accent {
+            Accent::Blur
+        } else {
+            Accent::Off
+        };
+        let composition = composition_accent(hwnd, policy, &palette);
+        let applied = if accent || shaped_live_glass {
+            composition
+        } else {
+            system
+        };
         if !applied {
             let solid = Palette::for_material(material_key, false);
             palette = Palette {
@@ -478,6 +482,29 @@ pub fn paint_background(
     glass: &mut glass::Cache,
     anchor: Option<windows::Win32::Foundation::RECT>,
 ) {
+    paint_background_with(rt, brush, palette, radius, glass, anchor, false);
+}
+
+pub fn paint_prepared_background(
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    palette: &Palette,
+    radius: f32,
+    glass: &mut glass::Cache,
+    anchor: Option<windows::Win32::Foundation::RECT>,
+) {
+    paint_background_with(rt, brush, palette, radius, glass, anchor, true);
+}
+
+fn paint_background_with(
+    rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    palette: &Palette,
+    radius: f32,
+    glass: &mut glass::Cache,
+    anchor: Option<windows::Win32::Foundation::RECT>,
+    prepared: bool,
+) {
     let size = unsafe { rt.GetSize() };
     let (width, height) = (size.width, size.height);
     use windows::Win32::Graphics::Direct2D::Common::*;
@@ -486,15 +513,28 @@ pub fn paint_background(
         // DWM owns the antialiased outer silhouette. Fill through that edge:
         // a second rounded alpha mask exposes the theme acrylic between the
         // independently rasterized curves, especially with an opaque tint.
-        if glass.paint(rt, palette.glass, radius, live_tint(palette), anchor) {
+        let tint = live_tint(palette);
+        let painted = if prepared {
+            glass.paint_prepared(rt, palette.glass, radius, tint, anchor)
+        } else {
+            glass.paint(rt, palette.glass, radius, tint, anchor)
+        };
+        if painted {
             return;
         }
-        rt.Clear(Some(&palette.background));
         let (mut dpi, mut dpi_y) = (96.0, 96.0);
         rt.GetDpi(&mut dpi, &mut dpi_y);
         let pixel = 96.0 / dpi;
         let pixels = rt.GetPixelSize();
-        let clipped = glass::window_clip_matches(rt.GetHwnd(), [pixels.width as i32, pixels.height as i32]);
+        let clipped =
+            glass::window_clip_matches(rt.GetHwnd(), [pixels.width as i32, pixels.height as i32], dpi, radius);
+        let mut fallback = palette.background;
+        if clipped && palette.glass.is_some() {
+            // Until the live texture arrives, keep the controls legible on
+            // the custom surface without putting Acrylic under its corners.
+            fallback.a = 1.0;
+        }
+        rt.Clear(Some(&fallback));
         let radius = if palette.is_glass() || anchor.is_some() || clipped {
             radius
         } else {
