@@ -21,12 +21,16 @@ theme = "system"
 # "dracula", "one-dark", "solarized", "rose-pine" or "liquid-glass".
 palette = "windows"
 
+# Keep desktop frames in memory for live Liquid Glass refraction.
+glass_live = false
+
 # Liquid Glass optics, in percent. Light mode caps transparency at 100%.
 glass_transparency = 100
 glass_refraction = 100
 glass_distortion = 100
 glass_dispersion = 100
 glass_edge = 30
+glass_blur = 55
 
 # Launcher backdrop: "acrylic", "mica" or "solid"
 backdrop = "acrylic"
@@ -73,11 +77,14 @@ dock_screen = "pointer"
 dock_search_button = true
 
 # App window list shown when hovering a running app icon:
-# "multiple" (only when the app has multiple windows), "always", or "off".
-window_list = "multiple"
+# "always" (one or more windows), "multiple" (two or more), or "off".
+window_list = "always"
 
 # App icons in the dock, in DIPs (24 to 40).
 dock_icon_size = 32
+
+# Dock corner radius in DIPs (0 to 32, limited to half the dock height).
+dock_corner_radius = 8
 
 # Sections from left to right. Drag a section in the dock to change this order.
 dock_order = ["launcher", "apps", "tray", "status", "sound", "battery", "wifi", "bluetooth", "clock"]

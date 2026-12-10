@@ -111,6 +111,7 @@ const HIDE_AFTER: u8 = 5;
 /// The slide and the hover take this long. The owner's frames step them
 /// (`Dock::frame`), so no timer here does.
 const SLIDE_MS: f32 = 180.0;
+const GLASS_PREWARM: Duration = Duration::from_millis(240);
 const HOVER_MS: f32 = 110.0;
 /// Hides the desktop pill after a scroll.
 const DESKTOP_TIMER: usize = 106;
@@ -424,6 +425,7 @@ struct State {
     material: Option<crate::theme::MaterialKey>,
     window_list_mode: WindowListMode,
     app_icon_size: f32,
+    corner_radius: f32,
     renderer: render::Renderer,
     dpi: u32,
     hover: Option<usize>,
@@ -474,6 +476,8 @@ struct State {
     /// Where the window rests, in physical pixels, and when it began sliding there.
     top: i32,
     slide: Option<Instant>,
+    /// Hidden until the resting backdrop is ready or this deadline passes.
+    prewarm: Option<Instant>,
     slide_from: f32,
     slide_to: f32,
     hover_levels: Vec<f32>,
@@ -677,6 +681,7 @@ pub struct DockConfig {
     placement: logic::StatusPlacement,
     order: [logic::Section; 9],
     size: f32,
+    corner_radius: f32,
     mode: WindowListMode,
     search: bool,
     autohide: bool,
@@ -687,6 +692,7 @@ impl From<&crate::config::Config> for DockConfig {
         let placement = logic::StatusPlacement::new(&config.dock_status_group, &config.dock_status_icons);
         let order = logic::section_order(config.dock_order.iter().map(String::as_str));
         let size = (config.dock_icon_size as f32).clamp(logic::MIN_APP_ICON_SIZE, logic::MAX_APP_ICON_SIZE);
+        let corner_radius = config.dock_corner_radius.min(32) as f32;
         let mode = config.window_list;
         let search = config.dock_search_button;
         let autohide = config.dock_autohide;
@@ -695,6 +701,7 @@ impl From<&crate::config::Config> for DockConfig {
             placement,
             order,
             size,
+            corner_radius,
             mode,
             search,
             autohide,
@@ -745,6 +752,7 @@ impl Dock {
             material: None,
             window_list_mode: WindowListMode::default(),
             app_icon_size: logic::DEFAULT_APP_ICON_SIZE,
+            corner_radius: render::BACKGROUND_RADIUS,
             renderer: render::Renderer::new()?,
             dpi: 96,
             hover: None,
@@ -783,6 +791,7 @@ impl Dock {
             held_dpi: None,
             top: 0,
             slide: None,
+            prewarm: None,
             slide_from: 0.0,
             slide_to: 0.0,
             hover_levels: Vec::new(),
@@ -1041,6 +1050,13 @@ impl Dock {
 
     pub fn capture_slide(&mut self) {
         self.update(None, move |s| {
+            if s.prewarm.is_some() {
+                return;
+            }
+            if !s.revealed && s.slide_to > 0.5 {
+                s.reveal();
+                return;
+            }
             let to = if s.slide_to > 0.5 { 0.0 } else { 1.0 };
             s.revealed = to < 0.5;
             if !s.revealed {
@@ -1057,13 +1073,15 @@ impl Dock {
         // While a handler holds the state, assume so: the frame is applied once it lets go.
         self.state
             .try_borrow()
-            .map(|s| s.slide.is_some() || s.hover_tick.is_some())
+            .map(|s| s.prewarm.is_some() || s.slide.is_some() || s.hover_tick.is_some())
             .unwrap_or(true)
     }
 
     pub fn frame(&mut self) {
         self.update(Some("frame"), move |s| {
-            if s.slide.is_some() {
+            if s.prewarm.is_some() {
+                s.step_prewarm();
+            } else if s.slide.is_some() {
                 s.step_slide();
             }
             if s.hover_tick.is_some() {
@@ -1109,6 +1127,7 @@ impl Dock {
             s.visible = true;
             s.away = 0;
             s.stop_slide();
+            s.update_window_clip();
             // The icons are back at rest, whether or not `refresh` lays out again.
             s.publish_rects();
             s.refresh();
@@ -1132,12 +1151,21 @@ impl Dock {
         let Ok(s) = self.state.try_borrow() else {
             return self.native_rect();
         };
-        RECT {
-            left: s.left,
-            top: s.top,
-            right: s.left + s.width,
-            bottom: s.top + (logic::height(logic::layout_scale(s.app_icon_size)) * s.dpi as f32 / 96.0).round() as i32,
-        }
+        s.resting_rect()
+    }
+
+    pub fn handoff_glass_to(&self, hwnd: HWND) {
+        crate::glass::handoff(self.hwnd, hwnd);
+    }
+
+    pub fn handoff_glass_from(&self, hwnd: HWND) {
+        crate::glass::handoff(hwnd, self.hwnd);
+    }
+
+    pub fn glass_corner_radius(&self) -> f32 {
+        self.state
+            .try_borrow()
+            .map_or(render::BACKGROUND_RADIUS, |state| state.effective_corner_radius())
     }
 
     /// Call after index or icon batches.
@@ -1159,6 +1187,7 @@ impl Dock {
             placement,
             order,
             size,
+            corner_radius,
             mode,
             search,
             autohide,
@@ -1168,6 +1197,7 @@ impl Dock {
             if s.status_placement == placement
                 && s.order == order
                 && s.app_icon_size == size
+                && s.corner_radius == corner_radius
                 && s.window_list_mode == mode
                 && s.search_button == search
                 && s.autohide == autohide
@@ -1187,6 +1217,8 @@ impl Dock {
             s.status_placement = placement;
             s.order = order;
             s.app_icon_size = size;
+            let radius_changed = s.corner_radius != corner_radius;
+            s.corner_radius = corner_radius;
             s.window_list_mode = mode;
             s.search_button = search;
             s.autohide = autohide;
@@ -1198,6 +1230,12 @@ impl Dock {
                 s.reveal();
             } else {
                 s.refresh();
+            }
+            if radius_changed && !s.suspended {
+                s.update_window_clip();
+                unsafe {
+                    let _ = InvalidateRect(Some(s.hwnd), None, false);
+                }
             }
         });
     }
@@ -1297,6 +1335,7 @@ impl Dock {
         let hover_part = hover_part.map(str::to_owned);
         self.update(Some("hold"), move |s| {
             let hover_part = hover_part.as_deref();
+            s.stop_slide();
             s.held = true;
             s.held_dpi = dpi;
             s.revealed = true;
@@ -1402,7 +1441,12 @@ impl State {
     }
 
     fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
+        if self.prewarm.is_some() {
+            return Ok(());
+        }
         let hwnd = self.hwnd;
+        let glass_anchor = self.resting_rect();
+        let corner_radius = self.effective_corner_radius();
         let parts = self.parts();
         let layout = self.row_layout();
         let State {
@@ -1428,6 +1472,8 @@ impl State {
         } = self;
         let frame = &render::Frame {
             layout,
+            glass_anchor,
+            corner_radius,
             dpi: *dpi,
             palette,
             items,
@@ -1460,6 +1506,7 @@ impl State {
         }
         self.material = Some(key);
         self.palette = crate::theme::apply_backdrop(self.hwnd, key, true);
+        self.update_window_clip();
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -1470,6 +1517,7 @@ impl State {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
+        self.window_previews.update_glass_clip(self.dpi, &self.palette);
     }
 
     fn refresh(&mut self) {
@@ -1580,7 +1628,7 @@ impl State {
         let status = status::read(self.status_placement);
         let unchanged = before.is_some_and(|before| before == items_key(&self.items)) && status == self.status;
         self.status = status;
-        if !unchanged {
+        if !unchanged || self.prewarm.is_some() {
             self.place();
         }
         if self.suspended {
@@ -1596,20 +1644,11 @@ impl State {
         }
         unsafe {
             let was_shown = IsWindowVisible(self.hwnd).as_bool();
-            let shown = self.visible && (self.revealed || self.slide.is_some()) && !self.fullscreen;
+            let shown =
+                self.visible && (self.revealed || self.slide.is_some()) && self.prewarm.is_none() && !self.fullscreen;
             match (was_shown, shown) {
                 (false, true) => {
-                    // Show and raise together. A dock already on screen keeps its Z-order.
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    self.paint_now();
+                    self.show_placed();
                 }
                 (true, false) => {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -1749,6 +1788,9 @@ impl State {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
+            return;
+        }
+        if self.prewarm.is_some() {
             return;
         }
         if self.press.is_some() && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } >= 0 {
@@ -1970,6 +2012,9 @@ impl State {
 
     /// Shows the dock, or reverses an outgoing slide at its current position.
     fn reveal(&mut self) {
+        if self.prewarm.is_some() {
+            return;
+        }
         let hidden = !self.revealed && self.slide.is_none();
         self.revealed = true;
         self.update_status();
@@ -1977,8 +2022,49 @@ impl State {
         if hidden {
             self.slide_to = 1.0;
         }
+        if hidden && self.autohide && self.palette.is_glass() && !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.prewarm = Some(Instant::now() + GLASS_PREWARM);
+            self.refresh();
+            self.step_prewarm();
+            if self.prewarm.is_some() {
+                self.request_frame();
+            }
+            return;
+        }
         self.start_slide(0.0);
         self.refresh();
+    }
+
+    fn step_prewarm(&mut self) {
+        let Some(deadline) = self.prewarm else { return };
+        let radius = self.effective_corner_radius();
+        let ready = crate::theme::prepare_glass(self.hwnd, self.resting_rect(), self.dpi, &self.palette, radius);
+        if ready || Instant::now() >= deadline {
+            if fullscreen_foreground(self.hwnd) {
+                self.retract();
+                self.revealed = false;
+                return;
+            }
+            self.prewarm = None;
+            self.start_slide(0.0);
+            self.show_placed();
+        }
+    }
+
+    fn show_placed(&mut self) {
+        // Show and raise together. A dock already on screen keeps its Z-order.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        self.paint_now();
     }
 
     /// How far through its time a running slide is: 1 or more once it is over.
@@ -2016,6 +2102,9 @@ impl State {
     }
 
     fn stop_slide(&mut self) {
+        if self.prewarm.take().is_some() {
+            crate::glass::stop(self.hwnd);
+        }
         self.slide = None;
         self.slide_from = 0.0;
         self.slide_to = 0.0;
@@ -2120,6 +2209,40 @@ impl State {
         (capacity, scroll, width)
     }
 
+    fn resting_rect(&self) -> RECT {
+        let height = (logic::height(logic::layout_scale(self.app_icon_size)) * self.dpi as f32 / 96.0).round() as i32;
+        RECT {
+            left: self.left,
+            top: self.top,
+            right: self.left + self.width,
+            bottom: self.top + height,
+        }
+    }
+
+    fn effective_corner_radius(&self) -> f32 {
+        let rect = self.resting_rect();
+        let height = rect.bottom - rect.top;
+        let width = rect.right - rect.left;
+        let short_side = if width > 0 { height.min(width) } else { height };
+        let max_radius = short_side as f32 / (self.dpi as f32 / 96.0) / 2.0;
+        self.corner_radius.min(max_radius)
+    }
+
+    fn update_window_clip(&self) {
+        if self.suspended {
+            return;
+        }
+        let rect = self.resting_rect();
+        let clip = (rect.right > rect.left && rect.bottom > rect.top).then(|| {
+            (
+                [rect.right - rect.left, rect.bottom - rect.top],
+                self.dpi,
+                self.effective_corner_radius(),
+            )
+        });
+        crate::glass::set_window_clip(self.hwnd, clip);
+    }
+
     fn place(&mut self) {
         let previous = (self.dpi, self.left, self.top, self.width, self.scroll, self.capacity);
         if self.suspended {
@@ -2211,6 +2334,7 @@ impl State {
             if resized || old.left != x || old.top != y {
                 let _ = SetWindowPos(self.hwnd, None, x, y, width, height, flags);
             }
+            self.update_window_clip();
             if resized {
                 self.paint_now();
             }
@@ -3434,6 +3558,7 @@ unsafe extern "system" fn foreground_moved(
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::glass::window_message(hwnd, msg, wp);
     unsafe {
         let Some(filtered) = crate::theme::filter_broadcast(msg, wp, lp) else {
             return DefWindowProcW(hwnd, msg, wp, lp);
@@ -3550,8 +3675,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_TIMER => {
-                    s.prefetch_jump_list();
-                    s.show_windows();
+                    s.step_windows();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_HIDE_TIMER => {
@@ -3597,6 +3721,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                    s.hide_windows();
                     if msg == WM_DISPLAYCHANGE {
                         s.edge_previous = None;
                         s.edge_held = None;
@@ -3617,6 +3742,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return LRESULT(0);
                 }
                 WM_LBUTTONDOWN => {
+                    s.hide_windows();
                     s.press(lp);
                     return LRESULT(0);
                 }
@@ -3790,6 +3916,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 
 /// The flyout and the tooltip, which share the dock's state.
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    crate::glass::window_message(hwnd, msg, wp);
     unsafe {
         let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const StateCell;
         if let Some(cell) = pointer.as_ref() {

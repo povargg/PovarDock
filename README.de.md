@@ -50,17 +50,18 @@ nicht flackern.
 | Funktion | Was möglich ist |
 | --- | --- |
 | **Launcher** | <kbd>Alt</kbd>+<kbd>Leertaste</kbd> öffnet die Suche nach Apps, Dateien, Fenstern und Emojis. Dort lassen sich auch Befehle ausführen, Rechnungen lösen und Websuchen starten. |
-| **Dock und Infobereich** | Apps lassen sich anheften und anordnen. Wenn der Mauszeiger über einem App-Symbol steht, lässt sich das gewünschte Fenster anhand der Vorschau auswählen. Auch Sprunglisten sind im Dock verfügbar. Bereiche und Bildschirm sind einstellbar. Das Dock kann sichtbar bleiben oder sich automatisch ausblenden. |
+| **Dock und Infobereich** | Apps lassen sich anheften und anordnen. Wenn der Mauszeiger über einem App-Symbol steht, lässt sich das gewünschte Fenster anhand der Vorschau auswählen. Auch Sprunglisten sind im Dock verfügbar. Bereiche, Bildschirm und Eckenradius sind einstellbar. Das Dock kann sichtbar bleiben oder sich automatisch ausblenden. |
 | **Systemfunktionen** | Im Dock gibt es Uhr, Lautstärke, Mediensteuerung, Akkustand, WLAN und Bluetooth. Im Energiemenü stehen Energiesparmodus, Neustart und Herunterfahren zur Auswahl. |
 | **Designs** | Zur Auswahl stehen unter anderem Gruvbox, Tokyo Night, Nord, Catppuccin und Rosé Pine. Farbe und Hintergrund lassen sich anpassen. Bei Liquid Glass sind auch Rand, Lichtbrechung und Transparenz einstellbar. |
 | **Virtuelle Desktops** | Mit den Pfeilen neben der Nummer oder mit **Alt + 1–9** lässt sich der Desktop wechseln. Mit zusätzlicher **Umschalttaste** wechselt das aktive Fenster mit. Das Tastenkürzel erstellt fehlende Desktops bis zum gewählten Ziel. Auf dem letzten Desktop legt der rechte Pfeil einen weiteren an. Die Modifikatortasten sind unter **Settings → General** einstellbar. |
 | **Portable Anwendung** | Dock, Launcher und Einstellungen stecken in derselben ausführbaren Datei. Unter **Settings → About** lässt sich nach neuen Versionen von PovarDock suchen. |
 
 > [!NOTE]
-> Liquid Glass befindet sich in einer frühen Entwicklungsphase. Auf manchen
-> Hintergründen können Lichtbrechung und Ränder noch ungleichmäßig aussehen.
-> Bei einem Wert von **0 %** für **Transparency** ist die Oberfläche nahezu
-> undurchsichtig.
+> Unter **Settings → Appearance → Liquid Glass → Live refraction** lassen sich
+> Live-Unschärfe, Lichtbrechung und Farbdispersion einschalten. Kompatible
+> Bildschirmaufnahmen blenden Glasfenster in diesem Modus aus. Ohne **Live
+> refraction** bleibt das Dock in der Bildschirmfreigabe sichtbar und nutzt
+> den Unschärfeeffekt von Windows Acrylic.
 
 ## Installation
 

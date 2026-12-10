@@ -1,6 +1,6 @@
 [package]
 name = "wisp"
-version = "0.10.4"
+version = "0.10.5"
 edition = "2024"
 description = "A customizable dock and keyboard launcher for Windows 11"
 license = "MIT"
@@ -17,7 +17,7 @@ members = ["settings"]
 # Side-by-side build with its own data folder and window names.
 nightly = ["wisp-settings/nightly"]
 # Buffered QPC measurements and isolated capture scenarios; absent in shipping builds.
-perf-trace = ["windows/Win32_System_Performance"]
+perf-trace = []
 
 [dependencies]
 wisp-settings = { path = "settings" }
@@ -57,6 +57,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_System_Performance",
     "Win32_Media_Audio",
     "Win32_Media_KernelStreaming",
     "Win32_Media_Audio_Endpoints",

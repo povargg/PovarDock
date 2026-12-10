@@ -28,7 +28,8 @@ pub struct Config {
     pub max_results: i64,
     pub theme: String,
     pub palette: PortfolioPalette,
-    pub glass: [i64; 5],
+    pub glass_live: bool,
+    pub glass: [i64; GLASS_CONTROLS.len()],
     pub backdrop: String,
     pub check_for_updates: bool,
     pub show_recent: bool,
@@ -41,6 +42,7 @@ pub struct Config {
     pub dock_autohide: bool,
     pub dock_search_button: bool,
     pub dock_icon_size: i64,
+    pub dock_corner_radius: i64,
     pub dock_order: [order::Section; 9],
     /// `#RRGGBB` or `#RRGGBBAA`, or empty for the theme's colors.
     pub dock_color: String,
@@ -81,6 +83,7 @@ impl Config {
             .iter()
             .find_map(|&(palette, key, _)| (key == palette_key).then_some(palette))
             .ok_or("Unknown color palette.")?;
+        let glass_live = boolean("glass_live")?;
         let glass = GLASS_CONTROLS.map(|(key, _, max, default)| get(key).as_integer().unwrap_or(default).clamp(0, max));
         let backdrop = string("backdrop")?;
         choice(&backdrop, &["acrylic", "mica", "solid"], "backdrop")?;
@@ -96,6 +99,11 @@ impl Config {
             .filter(|value| *value >= 0)
             .ok_or("dock_icon_size must be a positive whole number of DIP.")?
             .clamp(24, 40);
+        let dock_corner_radius = get("dock_corner_radius")
+            .as_integer()
+            .filter(|value| *value >= 0)
+            .ok_or("dock_corner_radius must be a nonnegative whole number of DIP.")?
+            .min(32);
         let dock_color = string("dock_color")?;
         validate_color(&dock_color)?;
         let max_results = get("max_results")
@@ -134,6 +142,7 @@ impl Config {
             max_results,
             theme,
             palette,
+            glass_live,
             glass,
             backdrop,
             check_for_updates: boolean("check_for_updates")?,
@@ -147,6 +156,7 @@ impl Config {
             dock_autohide: boolean("dock_autohide")?,
             dock_search_button: boolean("dock_search_button")?,
             dock_icon_size,
+            dock_corner_radius,
             dock_order: order::section_order(
                 get("dock_order")
                     .as_array()
@@ -319,8 +329,10 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         "hotkey" => {
             crate::hotkey::parse(value.as_str().ok_or("Shortcut must be text.")?)?;
         }
-        "win_key" | "check_for_updates" if !value.is_bool() => return Err(format!("{key} must be true or false.")),
-        "win_key" | "check_for_updates" => {}
+        "win_key" | "check_for_updates" | "glass_live" if !value.is_bool() => {
+            return Err(format!("{key} must be true or false."));
+        }
+        "win_key" | "check_for_updates" | "glass_live" => {}
         "search_url" => validate_url(value.as_str().ok_or("Search URL must be text.")?)?,
         "max_results" if !value.as_integer().is_some_and(|value| (1..=20).contains(&value)) => {
             return Err("Choose between 1 and 20 results.".into());
@@ -332,6 +344,9 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         "dock_screen" if !value.is_str() => return Err("dock_screen must be text.".into()),
         "dock_icon_size" if !value.as_integer().is_some_and(|size| (24..=40).contains(&size)) => {
             return Err("Choose an app icon size between 24 and 40 DIP.".into());
+        }
+        "dock_corner_radius" if !value.as_integer().is_some_and(|radius| (0..=32).contains(&radius)) => {
+            return Err("Choose a dock corner radius between 0 and 32 DIP.".into());
         }
         "theme"
         | "palette"
@@ -346,6 +361,7 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         | "dock_autohide"
         | "dock_search_button"
         | "dock_icon_size"
+        | "dock_corner_radius"
         | "dock_screen"
         | "hide_taskbar" => {}
         "window_list" if !matches!(value.as_str(), Some("always" | "multiple" | "off")) => {
@@ -378,6 +394,32 @@ mod tests {
         );
         assert!(store.set("glass_edge", 101.into()).is_err());
         assert_eq!(store.set("glass_dispersion", 175.into()).unwrap().glass[3], 175);
+    }
+
+    #[test]
+    fn glass_capture_and_blur_options_validate_independently() {
+        assert!(validate_edit("glass_live", &true.into()).is_ok());
+        assert!(validate_edit("glass_live", &"true".into()).is_err());
+        assert!(validate_edit("glass_blur", &0.into()).is_ok());
+        assert!(validate_edit("glass_blur", &100.into()).is_ok());
+        assert!(validate_edit("glass_blur", &101.into()).is_err());
+    }
+
+    #[test]
+    fn older_configs_default_to_native_glass_and_new_values_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        std::fs::write(&store.path, "palette = 'liquid-glass'\n").unwrap();
+
+        let migrated = store.load().unwrap();
+        assert!(!migrated.glass_live);
+        assert_eq!(migrated.glass[5], 55);
+
+        assert!(store.set("glass_live", true.into()).unwrap().glass_live);
+        assert_eq!(store.set("glass_blur", 72.into()).unwrap().glass[5], 72);
+        let reloaded = store.load().unwrap();
+        assert!(reloaded.glass_live);
+        assert_eq!(reloaded.glass[5], 72);
     }
 
     #[test]
@@ -436,7 +478,8 @@ mod tests {
         assert!(!old.dock && !old.hide_taskbar);
         assert_eq!(old.position, "center");
         assert_eq!(old.max_results, config.max_results);
-        assert_eq!(config.window_list, "multiple");
+        assert_eq!(config.window_list, "always");
+        assert_eq!(old.window_list, "always");
         assert_eq!(Config::from_document(&DEFAULT_CONFIG.parse().unwrap()).unwrap(), config);
     }
 
@@ -558,6 +601,26 @@ mod tests {
         assert!(Config::from_document(&"max_results = -1".parse().unwrap()).is_err());
         // The launcher reads the size as unsigned, so Settings rejects a negative one too.
         assert!(Config::from_document(&"dock_icon_size = -1".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn saves_dock_corner_radius_at_both_ends_of_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        assert!(store.set("dock_corner_radius", (-1).into()).is_err());
+        assert!(store.set("dock_corner_radius", 33.into()).is_err());
+        std::fs::write(&store.path, "dock = true\n").unwrap();
+        assert_eq!(store.load().unwrap().dock_corner_radius, 8);
+        for value in [0, 32] {
+            assert_eq!(
+                store
+                    .set("dock_corner_radius", value.into())
+                    .unwrap()
+                    .dock_corner_radius,
+                value
+            );
+            assert_eq!(store.load().unwrap().dock_corner_radius, value);
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::commands::open_windows::{self, Window};
 use crate::theme::Palette;
 use layout::{contain, pixels};
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
 use windows::Win32::UI::Accessibility::*;
@@ -17,6 +18,30 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::Result;
 
 pub(super) use layout::Layout;
+
+const PREWARM_LEAD_MS: u32 = 200;
+const PREWARM_GRACE_MS: u32 = 100;
+const PREWARM_RETRY_MS: u32 = 16;
+
+struct Opening {
+    show_at: Instant,
+}
+
+impl Opening {
+    fn new(now: Instant, delay: u32) -> Self {
+        Self {
+            show_at: now + Duration::from_millis(u64::from(delay)),
+        }
+    }
+
+    fn timer_delay(&self, now: Instant, ready: bool) -> Option<u32> {
+        if now < self.show_at {
+            return Some(self.show_at.duration_since(now).as_millis().max(1) as u32);
+        }
+        let deadline = self.show_at + Duration::from_millis(u64::from(PREWARM_GRACE_MS));
+        (!ready && now < deadline).then_some(PREWARM_RETRY_MS)
+    }
+}
 
 pub(super) struct Entry {
     target: isize,
@@ -64,6 +89,8 @@ impl Drop for Thumbnail {
 pub(super) struct Previews {
     pub hwnd: HWND,
     pub slot: Option<usize>,
+    opening: Option<Opening>,
+    rect: Option<RECT>,
     renderer: render::Renderer,
     entries: Vec<Entry>,
     layout: Option<Layout>,
@@ -77,6 +104,8 @@ impl Previews {
         Ok(Self {
             hwnd: HWND::default(),
             slot: None,
+            opening: None,
+            rect: None,
             renderer: render::Renderer::new()?,
             entries: Vec::new(),
             layout: None,
@@ -89,10 +118,23 @@ impl Previews {
     fn clear(&mut self) {
         self.unhook();
         self.slot = None;
+        self.opening = None;
+        self.rect = None;
         self.entries.clear();
         self.layout = None;
         self.first = 0;
         self.hover = None;
+    }
+
+    pub(super) fn update_glass_clip(&self, dpi: u32, palette: &Palette) {
+        let clip = self.rect.filter(|_| palette.glass.is_some()).map(|rect| {
+            (
+                [rect.right - rect.left, rect.bottom - rect.top],
+                dpi,
+                render::BACKGROUND_RADIUS,
+            )
+        });
+        crate::glass::set_window_clip(self.hwnd, clip);
     }
 
     fn unhook(&mut self) {
@@ -187,8 +229,10 @@ impl State {
     pub(super) fn hover_windows(&mut self, slot: Option<usize>) {
         let _ = unsafe { KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER) };
         let slot = slot.filter(|&slot| {
-            self.item_at(slot)
-                .is_some_and(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))
+            self.press.is_none()
+                && self
+                    .item_at(slot)
+                    .is_some_and(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))
         });
         if self.window_previews.slot == slot {
             return;
@@ -198,11 +242,28 @@ impl State {
         self.window_previews.slot = slot;
         if slot.is_some() {
             self.hide_tip();
-            unsafe { SetTimer(Some(self.hwnd), WINDOWS_TIMER, if shown { 0 } else { TIP_MS }, None) };
+            let delay = if shown { 0 } else { TIP_MS };
+            self.window_previews.opening = Some(Opening::new(Instant::now(), delay));
+            let lead = if self.palette.glass.is_some() {
+                PREWARM_LEAD_MS
+            } else {
+                0
+            };
+            self.arm_windows(delay.saturating_sub(lead));
+        }
+    }
+
+    fn arm_windows(&mut self, delay: u32) {
+        if unsafe { SetTimer(Some(self.hwnd), WINDOWS_TIMER, delay, None) } == 0 {
+            self.hide_windows();
         }
     }
 
     pub(super) fn hide_windows(&mut self) {
+        if self.window_previews.slot.is_some() {
+            // A hidden popup may have a capture request without a WM_SHOWWINDOW to cancel it.
+            crate::glass::stop(self.window_previews.hwnd);
+        }
         self.window_previews.clear();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
@@ -224,20 +285,45 @@ impl State {
         unsafe { SetTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER, WINDOWS_HIDE_MS, None) };
     }
 
-    pub(super) fn show_windows(&mut self) {
+    pub(super) fn step_windows(&mut self) {
         let _ = unsafe { KillTimer(Some(self.hwnd), WINDOWS_TIMER) };
+        if self.window_previews.opening.is_none() {
+            return;
+        }
         if !self.visible || self.suspended || self.fullscreen || !self.revealed || self.slide_to > 0.5 {
             self.hide_windows();
             return;
         }
-        let Some(slot) = self.window_previews.slot else { return };
-        let Some(item) = self
-            .item_at(slot)
-            .filter(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))
-        else {
+        let Some(rect) = self.window_previews.rect.or_else(|| self.place_windows()) else {
             self.hide_windows();
             return;
         };
+        self.window_previews.update_glass_clip(self.dpi, &self.palette);
+        let ready = crate::theme::prepare_glass(
+            self.window_previews.hwnd,
+            rect,
+            self.dpi,
+            &self.palette,
+            render::BACKGROUND_RADIUS,
+        );
+        if let Some(delay) = self
+            .window_previews
+            .opening
+            .as_ref()
+            .and_then(|opening| opening.timer_delay(Instant::now(), ready))
+        {
+            self.arm_windows(delay);
+            return;
+        }
+        self.prefetch_jump_list();
+        self.show_windows();
+    }
+
+    fn place_windows(&mut self) -> Option<RECT> {
+        let slot = self.window_previews.slot?;
+        let item = self
+            .item_at(slot)
+            .filter(|item| logic::show_window_list(self.window_list_mode, item.windows.len()))?;
         let entries: Vec<_> = item
             .windows
             .iter()
@@ -252,8 +338,7 @@ impl State {
             ..Default::default()
         };
         if !unsafe { GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool() {
-            self.hide_windows();
-            return;
+            return None;
         }
         let scale = self.dpi as f32 / 96.0;
         let anchor = self.item_rect(slot);
@@ -264,36 +349,64 @@ impl State {
             cy: dip(anchor.top - info.rcWork.top - 2 * gap),
         };
         let list_width = (logic::LIST_TEXT_MAX + 2.0 * logic::LIST_PAD.0) as i32;
-        let Some(layout) = Layout::fit(entries.len(), available, list_width) else {
-            self.hide_windows();
-            return;
-        };
+        let layout = Layout::fit(entries.len(), available, list_width)?;
         let width = (layout.width as f32 * scale).round() as i32;
         let height = (layout.height as f32 * scale).round() as i32;
         let left =
             ((anchor.left + anchor.right - width) / 2).clamp(info.rcWork.left + gap, info.rcWork.right - gap - width);
-        self.hide_tip();
+        let top = anchor.top - gap - height;
         let previews = &mut self.window_previews;
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        unsafe {
+            SetWindowPos(
+                previews.hwnd,
+                None,
+                left,
+                top,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .ok()?;
+            GetClientRect(previews.hwnd, &mut client).ok()?;
+            if !ClientToScreen(previews.hwnd, &mut origin).as_bool() {
+                return None;
+            }
+        }
+        // Match the physical client bounds queried by the first glass paint.
+        let rect = RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + client.right,
+            bottom: origin.y + client.bottom,
+        };
+        previews.rect = Some(rect);
         previews.entries = entries;
         previews.layout = Some(layout);
-        previews.hover = None;
-        previews.first = 0;
+        Some(rect)
+    }
+
+    fn show_windows(&mut self) {
+        self.hide_tip();
+        let previews = &mut self.window_previews;
+        previews.opening = None;
         let placed = unsafe {
             SetWindowPos(
                 previews.hwnd,
                 Some(HWND_TOPMOST),
-                left,
-                anchor.top - gap - height,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             )
         };
         if placed.is_err() {
             self.hide_windows();
             return;
         }
-        previews.update_thumbnails(scale);
+        previews.update_thumbnails(self.dpi as f32 / 96.0);
         if previews.name_hook.is_invalid() {
             previews.name_hook = unsafe {
                 SetWinEventHook(
@@ -422,6 +535,20 @@ pub(super) fn message(cell: &StateCell, hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 mod tests {
     use super::*;
     use windows::core::w;
+
+    #[test]
+    fn preview_opening_honors_hover_delay_and_bounds_glass_wait() {
+        let opened = Instant::now();
+        let opening = Opening::new(opened, TIP_MS);
+        assert_eq!(opening.timer_delay(opened, false), Some(TIP_MS));
+        let prepare = opened + Duration::from_millis(u64::from(TIP_MS - PREWARM_LEAD_MS));
+        assert_eq!(opening.timer_delay(prepare, false), Some(PREWARM_LEAD_MS));
+        let due = opened + Duration::from_millis(u64::from(TIP_MS));
+        assert_eq!(opening.timer_delay(due, true), None);
+        assert_eq!(opening.timer_delay(due, false), Some(PREWARM_RETRY_MS));
+        let fallback = due + Duration::from_millis(u64::from(PREWARM_GRACE_MS));
+        assert_eq!(opening.timer_delay(fallback, false), None);
+    }
 
     struct TestWindow(HWND);
 

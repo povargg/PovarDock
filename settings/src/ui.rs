@@ -116,7 +116,7 @@ pub struct Settings {
     folder: Entity<InputState>,
     theme: Entity<Choices>,
     color_palette: Entity<Choices>,
-    glass: [Entity<SliderState>; 5],
+    glass: [Entity<SliderState>; GLASS_CONTROLS.len()],
     backdrop: Entity<Choices>,
     window_list: Entity<Choices>,
     dock_screen: Entity<SelectState<SearchableVec<SharedString>>>,
@@ -124,6 +124,7 @@ pub struct Settings {
     screen_values: Vec<String>,
     results: Entity<SliderState>,
     app_icon_size: Entity<SliderState>,
+    dock_corner_radius: Entity<SliderState>,
     /// Whether Appearance's Advanced section is expanded.
     advanced_open: bool,
     dock_picker: Entity<ColorPickerState>,
@@ -330,6 +331,13 @@ impl Settings {
                 .step(1.)
                 .default_value(config.dock_icon_size as f32)
         });
+        let dock_corner_radius = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(32.)
+                .step(1.)
+                .default_value(config.dock_corner_radius as f32)
+        });
         let dock_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         // Digits only, so a field never holds something that is not a number.
         let digits = regex::Regex::new(r"^[0-9]{0,3}$").unwrap();
@@ -461,6 +469,15 @@ impl Settings {
             }
         })
         .detach();
+        cx.subscribe_in(&dock_corner_radius, window, |this, _, event, window, cx| {
+            if let SliderEvent::Change(value) = event {
+                let value = (value.start().round() as i64).clamp(0, 32);
+                if value != this.config.dock_corner_radius {
+                    this.save("dock_corner_radius", value.into(), window, cx);
+                }
+            }
+        })
+        .detach();
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.pinned_count = Self::pinned_count();
@@ -503,6 +520,7 @@ impl Settings {
             screen_values,
             results,
             app_icon_size,
+            dock_corner_radius,
             advanced_open: false,
             dock_picker,
             dock_rgb,
@@ -781,6 +799,9 @@ impl Settings {
                 let app_icon_size = self.config.dock_icon_size as f32;
                 self.app_icon_size
                     .update(cx, |state, cx| state.set_value(app_icon_size, window, cx));
+                let dock_corner_radius = self.config.dock_corner_radius as f32;
+                self.dock_corner_radius
+                    .update(cx, |state, cx| state.set_value(dock_corner_radius, window, cx));
                 self.color_save = None;
                 self.show_dock_color(window, cx);
                 self.apply_theme(window, cx);
@@ -1257,6 +1278,15 @@ impl Settings {
                             .child(Slider::new(&self.app_icon_size).accessibility_label("App icon size")),
                     )
                     .child(divider(p))
+                    .child(
+                        item(
+                            "Dock corner radius",
+                            format!("{} DIP", self.config.dock_corner_radius),
+                            p,
+                        )
+                        .child(Slider::new(&self.dock_corner_radius).accessibility_label("Dock corner radius")),
+                    )
+                    .child(divider(p))
                     .child(row(
                         "Pinned apps",
                         format!("{} pinned", self.pinned_count),
@@ -1393,10 +1423,26 @@ impl Settings {
                 page.child(div().h_3())
                     .child(label("Liquid Glass", p))
                     .child(
-                        group(p).children(GLASS_CONTROLS.iter().enumerate().map(|(index, &(_, title, _, _))| {
-                            item(title, format!("{}%", self.config.glass[index]), p)
-                                .child(Slider::new(&self.glass[index]).accessibility_label(title))
-                        })),
+                        group(p)
+                            .child(row(
+                                "Live refraction",
+                                "Keeps desktop frames in memory for live optics. Turn it off to use Windows blur, with the dock visible in screen shares.",
+                                Switch::new("glass-live")
+                                    .checked(self.config.glass_live)
+                                    .accessibility_label("Live refraction")
+                                    .on_change(cx.listener(|this, enabled: &bool, window, cx| {
+                                        this.save("glass_live", (*enabled).into(), window, cx);
+                                    })),
+                                p,
+                            ))
+                            .child(divider(p))
+                            .children(GLASS_CONTROLS.iter().enumerate().filter_map(|(index, &(_, title, _, _))| {
+                                let always_available = index == 0;
+                                (always_available || self.config.glass_live).then(|| {
+                                    item(title, format!("{}%", self.config.glass[index]), p)
+                                        .child(Slider::new(&self.glass[index]).accessibility_label(title))
+                                })
+                            })),
                     )
             })
             .child(div().h_3())

@@ -16,6 +16,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetForegroundWindow};
 use windows::core::{PCWSTR, Result, w};
 
+pub(super) const BACKGROUND_RADIUS: f32 = 8.0;
+
 /// Vertical layout, in DIPs, shared by the app slots and the status parts.
 /// Icons sit a little above center to leave room for the running indicator.
 use super::logic::{ICON_CENTER_Y, INDICATOR_TOP, TILE_BOTTOM, TILE_RADIUS, TILE_TOP};
@@ -120,6 +122,8 @@ pub struct Renderer {
 
 pub struct Frame<'a> {
     pub layout: logic::RowLayout,
+    pub glass_anchor: RECT,
+    pub corner_radius: f32,
     pub dpi: u32,
     pub palette: &'a Palette,
     pub items: &'a [Item],
@@ -275,7 +279,7 @@ impl Renderer {
     pub fn draw(&mut self, hwnd: HWND, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
-            background(target, frame.palette, frame.layout_scale);
+            background(target, frame.palette, frame.corner_radius, Some(frame.glass_anchor));
             unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
         })
     }
@@ -319,7 +323,7 @@ impl Renderer {
         use super::power_menu::{Item, PAD, ROW, WIDTH};
 
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette, BACKGROUND_RADIUS, None);
             for (index, item) in menu.items().into_iter().enumerate() {
                 let top = PAD + index as f32 * ROW;
                 let bottom = top + ROW;
@@ -362,7 +366,7 @@ impl Renderer {
 
     pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette, BACKGROUND_RADIUS, None);
             let size = unsafe { target.rt.GetSize() };
             unsafe { target.brush.SetColor(&palette.text) };
             text(
@@ -393,7 +397,7 @@ impl Renderer {
     /// Draws the cards underneath the thumbnails composed by DWM.
     pub fn draw_windows(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, frame: WindowPreviews<'_>) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette, BACKGROUND_RADIUS, None);
             let dip_rect = |area: RECT| rect(area.left as f32, area.top as f32, area.right as f32, area.bottom as f32);
             for (index, entry) in frame.entries.iter().enumerate() {
                 let card = dip_rect(frame.layout.card(index));
@@ -456,7 +460,7 @@ impl Renderer {
         name: &str,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, 1.0);
+            background(target, palette, BACKGROUND_RADIUS, None);
             let size = unsafe { target.rt.GetSize() };
             let middle = size.height / 2.0;
             let mut x = DESKTOP_PAD;
@@ -610,14 +614,8 @@ fn tile(target: &Target, frame: &Frame, left: f32, right: f32, color: &D2D1_COLO
 }
 
 /// DWM rounds the corners and draws the backdrop; this only tints it.
-fn background(target: &mut Target, palette: &Palette, layout_scale: f32) {
-    crate::theme::paint_background(
-        &target.rt,
-        &target.brush,
-        palette,
-        8.0 * layout_scale,
-        &mut target.glass,
-    );
+fn background(target: &mut Target, palette: &Palette, radius: f32, anchor: Option<RECT>) {
+    crate::theme::paint_background(&target.rt, &target.brush, palette, radius, &mut target.glass, anchor);
 }
 
 /// Draws a notification icon centered on (`x`, `y`). Its pixels are made
@@ -662,7 +660,7 @@ fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32) -> Re
 }
 
 fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
-    background(target, frame.palette, 1.0);
+    background(target, frame.palette, BACKGROUND_RADIUS, None);
     target
         .tray
         .retain(|key, _| frame.tray.iter().any(|shown| shown.icon.key() == *key));

@@ -30,12 +30,13 @@ pub struct Colors {
     pub warm: u32,
 }
 
-pub const GLASS_CONTROLS: [(&str, &str, i64, i64); 5] = [
+pub const GLASS_CONTROLS: [(&str, &str, i64, i64); 6] = [
     ("glass_transparency", "Transparency", 200, 100),
-    ("glass_refraction", "Rim refraction", 200, 100),
-    ("glass_distortion", "Rim distortion", 200, 100),
+    ("glass_refraction", "Refraction", 200, 100),
+    ("glass_distortion", "Lens distortion", 200, 100),
     ("glass_dispersion", "Color dispersion", 200, 100),
     ("glass_edge", "Edge thickness", 100, 30),
+    ("glass_blur", "Blur", 100, 55),
 ];
 
 impl PortfolioPalette {

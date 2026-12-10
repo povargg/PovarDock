@@ -293,7 +293,7 @@ impl Renderer {
         let result = unsafe {
             rt.BeginDraw();
             self.stops.clear();
-            crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius, &mut target.glass);
+            crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius, &mut target.glass, None);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
             let (x, y) = crate::morph::content_offset(size.width, size.height, width, height);

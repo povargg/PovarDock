@@ -106,8 +106,10 @@ fn request_frames() {
 
 /// Keeps frames coming while anything animates, and stops them after.
 fn sync_frames() {
-    let animating =
-        with_launcher(|l| l.morph.is_some() || l.dock.as_ref().is_some_and(Dock::animating)).unwrap_or(false);
+    let animating = with_launcher(|l| {
+        l.pending_show.is_some() || l.morph.is_some() || l.dock.as_ref().is_some_and(Dock::animating)
+    })
+    .unwrap_or(false);
     PACER.with(|pacer| {
         if let Some(pacer) = pacer.borrow().as_ref() {
             pacer.active.store(animating, Ordering::Release);
@@ -257,6 +259,7 @@ pub fn run() -> Result<()> {
             position: (0, 0),
             rows_that_fit: usize::MAX,
             visible: false,
+            pending_show: None,
             editor: crate::editor::Editor::default(),
             searcher: Searcher::new(),
             update_version: None,
@@ -394,6 +397,7 @@ struct Launcher {
     /// Number of results that fit in the current monitor's work area.
     rows_that_fit: usize,
     visible: bool,
+    pending_show: Option<Instant>,
 
     editor: crate::editor::Editor,
     searcher: Searcher,
@@ -725,6 +729,9 @@ impl Launcher {
         let file_search_changed = config.file_search != self.config.file_search
             || config.file_search_everything != self.config.file_search_everything
             || config.file_search_exclude != self.config.file_search_exclude;
+        if self.pending_show.is_some() {
+            self.hide();
+        }
         self.config = config;
         self.taskbar_failures = 0;
         self.sync_shell();
@@ -782,6 +789,9 @@ impl Launcher {
         if !hider.is_peeking() {
             return;
         }
+        if self.pending_show.is_some() {
+            self.hide();
+        }
         // The dock would cover the taskbar.
         if let Some(dock) = &mut self.dock {
             dock.hide();
@@ -805,6 +815,7 @@ impl Launcher {
         }
         if let Some(dock) = &mut self.dock
             && !self.visible
+            && self.pending_show.is_none()
         {
             dock.show();
         }
@@ -922,14 +933,24 @@ impl Launcher {
         self.material = Some(key);
         // Use the dock's persistent material and color in either launcher placement.
         self.palette = crate::theme::apply_backdrop(self.hwnd, key, true);
+        if self.visible || self.morph.is_some() {
+            self.update_window_clip(self.current_rect());
+        }
         self.invalidate();
     }
 
     fn toggle(&mut self) {
-        if self.visible { self.hide() } else { self.show() }
+        if self.visible || self.pending_show.is_some() {
+            self.hide()
+        } else {
+            self.show()
+        }
     }
 
     fn show(&mut self) {
+        if self.pending_show.is_some() {
+            return;
+        }
         let _span = util::perf::Span::new("show");
         util::perf::input("show_to_content");
         self.reload_config_if_changed();
@@ -958,9 +979,14 @@ impl Launcher {
         self.morphed = should_morph;
         let from = if self.unified() {
             let rect = self.outline.unwrap_or_else(|| self.current_rect());
-            let suspended = self.dock.as_mut().unwrap().suspend();
+            let dock = self.dock.as_mut().unwrap();
+            let suspended = dock.suspend();
+            let resting = dock.resting_rect();
             should_morph.then_some(if self.morph.is_some() || self.visible {
                 rect
+            } else if self.palette.glass.is_some() && suspended.bottom > resting.bottom {
+                // A slide can hang below the monitor, outside live capture.
+                resting
             } else {
                 suspended
             })
@@ -989,6 +1015,46 @@ impl Launcher {
         if let Some(from) = from {
             self.begin_morph(from, self.launcher_rect(), true, opacity);
         }
+        if self.palette.glass.is_some()
+            && let Some(dock) = self.dock.as_ref().filter(|dock| !dock.shared())
+        {
+            dock.handoff_glass_to(self.hwnd);
+        }
+        if self.palette.glass.is_some()
+            && !unsafe { IsWindowVisible(self.hwnd).as_bool() }
+            && !self.prepare_show_glass()
+        {
+            self.pending_show = Some(Instant::now() + Duration::from_millis(240));
+            request_frames();
+            return;
+        }
+        self.show_window();
+    }
+
+    fn prepare_show_glass(&self) -> bool {
+        let opacity = self.morph.as_ref().map_or(1.0, |morph| morph.from_opacity);
+        crate::theme::prepare_glass(
+            self.hwnd,
+            self.current_rect(),
+            self.dpi,
+            &self.palette,
+            self.corner_radius(opacity),
+        )
+    }
+
+    fn step_pending_show(&mut self) {
+        if let Some(deadline) = self.pending_show
+            && (Instant::now() >= deadline || self.prepare_show_glass())
+        {
+            self.pending_show = None;
+            if let Some(morph) = &mut self.morph {
+                morph.start = Instant::now();
+            }
+            self.show_window();
+        }
+    }
+
+    fn show_window(&mut self) {
         self.last_mouse = cursor_pos();
         self.visible = true;
         // The launcher takes the dock's place while it is open.
@@ -997,6 +1063,7 @@ impl Launcher {
         {
             dock.hide();
         }
+        self.update_window_clip(self.current_rect());
         self.set_collapsed_style(false);
         unsafe {
             let _ = ShowWindow(self.hwnd, if capture::active() { SW_SHOWNOACTIVATE } else { SW_SHOW });
@@ -1020,14 +1087,22 @@ impl Launcher {
                 let _ = ReleaseCapture();
             }
         }
-        if !self.visible {
+        let was_pending = self.pending_show.take().is_some();
+        if !self.visible && !was_pending {
             return;
+        }
+        if was_pending {
+            crate::glass::stop(self.hwnd);
         }
         let opacity = self.morph_opacity();
         self.trim_file_icons();
         self.visible = false;
         self.radios.close();
-        if self.morphed && self.unified() && !self.taskbar.as_ref().is_some_and(TaskbarWorker::is_peeking) {
+        if !was_pending
+            && self.morphed
+            && self.unified()
+            && !self.taskbar.as_ref().is_some_and(TaskbarWorker::is_peeking)
+        {
             let to = self.dock.as_ref().unwrap().resting_rect();
             self.begin_morph(self.outline.unwrap_or_else(|| self.current_rect()), to, false, opacity);
             self.set_collapsed_style(true);
@@ -1039,6 +1114,11 @@ impl Launcher {
                 let _ = KillTimer(Some(self.hwnd), SURFACE_TIMER);
             }
             return;
+        }
+        if self.palette.glass.is_some()
+            && let Some(dock) = self.dock.as_ref().filter(|dock| !dock.shared())
+        {
+            dock.handoff_glass_from(self.hwnd);
         }
         unsafe {
             let _ = KillTimer(Some(self.hwnd), CARET_TIMER);
@@ -1114,6 +1194,10 @@ impl Launcher {
     fn on_dpi_changed(&mut self, dpi: u32) {
         if dpi != self.dpi {
             self.set_dpi(dpi);
+            if self.pending_show.is_some() {
+                self.place_on_active_monitor();
+                return;
+            }
             // A morph can't go on at the old scale: end it where it was heading.
             self.finish_morph();
             self.outline = None;
@@ -1230,6 +1314,7 @@ impl Launcher {
                 },
             );
         }
+        self.update_window_clip(rect);
         self.renderer.resize(width.max(1) as u32, height.max(1) as u32);
         // The dock tells other apps where its icons are once the morph ends.
         if self.morph.is_some()
@@ -1237,6 +1322,32 @@ impl Launcher {
         {
             dock.surface_rect(rect, false);
         }
+    }
+
+    fn update_window_clip(&self, rect: RECT) {
+        if self.palette.is_glass() || (self.morph.is_some() && self.unified()) {
+            crate::glass::set_window_clip(
+                self.hwnd,
+                Some((
+                    [rect.right - rect.left, rect.bottom - rect.top],
+                    self.dpi,
+                    self.corner_radius(self.morph_opacity()),
+                )),
+            );
+        } else {
+            crate::glass::set_window_clip(self.hwnd, None);
+        }
+    }
+
+    fn corner_radius(&self, opacity: f32) -> f32 {
+        if (self.palette.is_glass() || self.morph.is_some())
+            && let Some(dock) = self.dock.as_ref().filter(|dock| dock.shared())
+        {
+            let collapsed = dock.glass_corner_radius();
+            let expanded = crate::morph::radius(if self.palette.is_glass() { 1.0 } else { 0.0 });
+            return collapsed + (expanded - collapsed) * opacity.clamp(0.0, 1.0);
+        }
+        crate::morph::radius(opacity)
     }
 
     fn set_collapsed_style(&self, collapsed: bool) {
@@ -1279,12 +1390,14 @@ impl Launcher {
 
     fn begin_morph(&mut self, from: RECT, to: RECT, opening: bool, from_opacity: f32) {
         util::perf::event("morph_begin");
-        // Composition acrylic re-blurs on every resize. Use its solid tint during
-        // motion, then restore the live material once the geometry settles.
-        self.palette =
-            crate::theme::apply_moving_backdrop(self.hwnd, crate::theme::MaterialKey::new(self.dark, &self.config));
-        // The window no longer has the material `apply_theme` last set.
-        self.material = None;
+        // A unified Liquid Glass surface keeps its capture on the shared HWND.
+        if !self.palette.is_glass() {
+            // Composition acrylic re-blurs on every resize. Keep the existing
+            // flat tint for the other palettes until the geometry settles.
+            self.palette =
+                crate::theme::apply_moving_backdrop(self.hwnd, crate::theme::MaterialKey::new(self.dark, &self.config));
+            self.material = None;
+        }
         // The clock starts once the backdrop is set, which can take a moment.
         self.morph = Some(Morph {
             from,
@@ -2116,7 +2229,7 @@ impl Launcher {
             opacity: crate::morph::fades(opacity).1,
             dock_opacity: crate::morph::fades(opacity).0,
             content_size,
-            radius: crate::morph::radius(opacity),
+            radius: self.corner_radius(opacity),
         };
         if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
             if crate::morph::fades(opacity).0 > 0.0
@@ -2742,6 +2855,7 @@ fn replay_pending_messages() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    crate::glass::window_message(hwnd, msg, wparam);
     let Some(filtered) = (unsafe { crate::theme::filter_broadcast(msg, wparam, lparam) }) else {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
@@ -2940,7 +3054,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
                 }
             });
             with_launcher(|l| {
-                l.step_morph();
+                if l.pending_show.is_some() {
+                    l.step_pending_show();
+                } else {
+                    l.step_morph();
+                }
                 if let Some(dock) = &mut l.dock {
                     dock.frame();
                 }

@@ -45,8 +45,8 @@ pub enum Position {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum WindowListMode {
-    #[default]
     Multiple,
+    #[default]
     Always,
     Off,
 }
@@ -62,6 +62,7 @@ pub struct Config {
     pub dock_autohide: bool,
     pub dock_search_button: bool,
     pub dock_icon_size: usize,
+    pub dock_corner_radius: usize,
     pub dock_order: Vec<String>,
     pub dock_status_group: Vec<String>,
     pub dock_status_icons: Vec<String>,
@@ -75,8 +76,9 @@ pub struct Config {
     pub max_results: usize,
     pub theme: Theme,
     pub palette: PortfolioPalette,
+    pub glass_live: bool,
     #[serde(skip)]
-    pub glass: [u8; 5],
+    pub glass: [u8; GLASS_CONTROLS.len()],
     pub backdrop: Backdrop,
     pub position: Position,
     pub show_recent: bool,
@@ -130,6 +132,7 @@ impl Config {
         let mut config = Self::parse(&text).map_err(|e| format!("config.toml: {}", e.message()))?;
         config.max_results = config.max_results.clamp(1, 20);
         config.dock_icon_size = config.dock_icon_size.clamp(24, 40);
+        config.dock_corner_radius = config.dock_corner_radius.min(32);
         let warning = config.drop_unusable_color();
         Ok((config, warning))
     }
@@ -213,12 +216,16 @@ mod tests {
     fn portfolio_themes_load_in_both_modes_with_the_original_config_defaults() {
         let original = Config::parse("hotkey = 'Ctrl+Space'\ntheme = 'light'\ndock = true").unwrap();
         assert_eq!(original.palette, PortfolioPalette::Windows);
-        assert_eq!(original.glass, [100, 100, 100, 100, 30]);
+        assert_eq!(original.glass, [100, 100, 100, 100, 30, 55]);
+        assert!(!original.glass_live);
+        let live_glass = Config::parse("glass_live = true\nglass_blur = 77").unwrap();
+        assert!(live_glass.glass_live);
+        assert_eq!(live_glass.glass[5], 77);
         for (palette, name, _) in PortfolioPalette::CHOICES {
             let text = format!("palette = '{name}'\nglass_edge = 500\nglass_distortion = -10");
             let config = Config::parse(&text).unwrap();
             assert_eq!(config.palette, palette);
-            assert_eq!(config.glass, [100, 100, 0, 100, 100]);
+            assert_eq!(config.glass, [100, 100, 0, 100, 100, 55]);
             if palette != PortfolioPalette::Windows {
                 assert_ne!(
                     palette.colors(true).unwrap().surface,
@@ -281,11 +288,20 @@ mod tests {
     fn legacy_pins_are_ignored() {
         let config = Config::parse("dock = true\ndock_apps = ['old.app']").unwrap();
         assert!(config.dock);
-        assert_eq!(config.window_list, super::WindowListMode::Multiple);
     }
 
     #[test]
-    fn window_list_modes_deserialize_and_older_config_defaults_to_multiple() {
+    fn window_list_defaults_to_always() {
+        assert_eq!(super::WindowListMode::default(), super::WindowListMode::Always);
+        assert_eq!(Config::default().window_list, super::WindowListMode::Always);
+        assert_eq!(
+            Config::parse("dock = true").unwrap().window_list,
+            super::WindowListMode::Always
+        );
+    }
+
+    #[test]
+    fn window_list_modes_deserialize() {
         for (value, expected) in [
             ("multiple", super::WindowListMode::Multiple),
             ("always", super::WindowListMode::Always),
@@ -308,6 +324,8 @@ mod tests {
         let default = Config::default();
         assert!(default.dock && default.hide_taskbar);
         assert_eq!(default.dock_icon_size, 32);
+        assert_eq!(config.dock_corner_radius, 8);
+        assert_eq!(default.dock_corner_radius, 8);
         assert_eq!(default.dock_tint(), None);
         assert_eq!(config.dock_color, "");
         assert_eq!(default.position, Position::Bottom);

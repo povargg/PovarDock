@@ -2,7 +2,14 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
-## Unreleased
+## 0.10.5 - 2026-12-10
+
+- Added opt-in Liquid Glass refraction with live background blur, color dispersion and a screen-sharing mode that uses Windows Acrylic.
+- Stabilized Liquid Glass when Windows masks part of the captured backdrop and kept the glass rim in the Acrylic mode.
+- Keep Liquid Glass through dock reveals, desktop switches and search animations. Round the search window to the glass shape and smooth the bevel with fixed lighting.
+- Show a live preview when hovering an app with a single open window by default.
+- Add an adjustable dock corner radius and prepare live glass during the window-preview hover delay.
+- Remove dark pixels around the expanded search window by using its native rounded region as the glass outline. Smooth strong refraction along the upper edge.
 
 ## 0.10.4 - 2026-11-29
 

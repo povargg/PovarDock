@@ -6,19 +6,22 @@ fn main() {
         let source = "assets/liquid-glass.hlsl";
         println!("cargo:rerun-if-changed={source}");
         println!("cargo:rerun-if-env-changed=GPUI_FXC_PATH");
-        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("liquid-glass.cso");
         let compiler = std::env::var_os("GPUI_FXC_PATH").unwrap_or_else(|| "fxc.exe".into());
-        let compiled = std::process::Command::new(compiler)
-            .args(["/nologo", "/T", "cs_5_0", "/E", "main", "/O3", "/Fo"])
-            .arg(&output)
-            .arg(source)
-            .output()
-            .expect("find fxc.exe on PATH or set GPUI_FXC_PATH");
-        assert!(
-            compiled.status.success(),
-            "Liquid Glass shader: {}",
-            String::from_utf8_lossy(&compiled.stderr)
-        );
+        let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        for (entry, output) in [("main", "liquid-glass.cso"), ("blur", "liquid-glass-blur.cso")] {
+            let output = out_dir.join(output);
+            let compiled = std::process::Command::new(&compiler)
+                .args(["/nologo", "/T", "cs_5_0", "/E", entry, "/O3", "/Fo"])
+                .arg(&output)
+                .arg(source)
+                .output()
+                .expect("find fxc.exe on PATH or set GPUI_FXC_PATH");
+            assert!(
+                compiled.status.success(),
+                "Liquid Glass {entry} shader: {}",
+                String::from_utf8_lossy(&compiled.stderr)
+            );
+        }
 
         let mut res = winresource::WindowsResource::new();
         let nightly = std::env::var_os("CARGO_FEATURE_NIGHTLY").is_some();

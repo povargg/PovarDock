@@ -157,6 +157,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_single_preview_has_a_clickable_thumbnail() {
+        let layout = Layout::fit(1, SIZE { cx: 640, cy: 320 }, 230).unwrap();
+        assert_eq!(layout.capacity, 1);
+        assert!(!layout.paged);
+        let thumbnail = layout.thumbnail(0).expect("thumbnail for the single window");
+        let center = POINT {
+            x: (thumbnail.left + thumbnail.right) / 2,
+            y: (thumbnail.top + thumbnail.bottom) / 2,
+        };
+        assert_eq!(layout.hit(center, 1.0, 1), Some(0));
+    }
+
+    #[test]
     fn fits_several_previews_in_the_work_area_and_uses_the_same_rects_for_clicks() {
         let bounds = SIZE { cx: 640, cy: 320 };
         let layout = Layout::fit(6, bounds, 230).unwrap();

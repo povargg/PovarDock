@@ -1,6 +1,6 @@
 use crate::config::{Backdrop, Config};
 use crate::glass;
-use crate::portfolio::PortfolioPalette;
+use crate::portfolio::{GLASS_CONTROLS, PortfolioPalette};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
 /// Brand color from `assets/icon.svg`.
@@ -110,6 +110,8 @@ enum Accent {
 
 pub struct Palette {
     pub glass: Option<glass::Style>,
+    liquid_glass: bool,
+    glass_rim: Option<f32>,
     pub background: D2D1_COLOR_F,
     pub text: D2D1_COLOR_F,
     pub subtext: D2D1_COLOR_F,
@@ -161,14 +163,27 @@ impl Palette {
         result.background_solid = opaque;
         result.acrylic_tint = rgba(colors.surface, 0.74);
         if palette == PortfolioPalette::LiquidGlass {
+            result.liquid_glass = true;
             result.background.a = if translucent {
                 glass::tint_opacity(dark, glass[0])
             } else {
                 1.0
             };
-            result.glass = Some(glass::Style { dark, controls: glass });
+            if translucent {
+                if glass[4] > 0 {
+                    result.glass_rim = Some(f32::from(glass[4].min(100)) / 100.0);
+                }
+                if material.glass_live {
+                    result.glass = Some(glass::Style { dark, controls: glass });
+                }
+            }
+            result.acrylic_tint.a = ACCENT_ALPHA;
         }
         result
+    }
+
+    pub fn is_glass(&self) -> bool {
+        self.liquid_glass
     }
 
     /// The palette for `dark` and `translucent`, recolored by `tint`. A
@@ -199,6 +214,8 @@ impl Palette {
         if dark {
             Self {
                 glass: None,
+                liquid_glass: false,
+                glass_rim: None,
                 background: if translucent {
                     rgba(0x1C1C1C, 0.3)
                 } else {
@@ -219,6 +236,8 @@ impl Palette {
         } else {
             Self {
                 glass: None,
+                liquid_glass: false,
+                glass_rim: None,
                 background: if translucent {
                     rgba(0xF3F3F3, 0.4)
                 } else {
@@ -318,13 +337,15 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, material: Material
     use windows::Win32::Graphics::Dwm::*;
     use windows::Win32::UI::Controls::MARGINS;
     let backdrop = material.backdrop;
-    let glass = material.palette == PortfolioPalette::LiquidGlass;
     let material_key = MaterialKey {
         tint: material.tint.map(|tint| tint.on(backdrop)),
         ..material
     };
-    let translucent = glass || backdrop != Backdrop::Solid && material.transparency;
+    let translucent = backdrop != Backdrop::Solid && material.transparency;
     let mut palette = Palette::for_material(material_key, translucent);
+    if palette.glass.is_none() {
+        glass::stop(hwnd);
+    }
     // DWM's caption and dark-mode flags follow the text the tint chose.
     let caption_dark = palette.text.r > 0.5;
     unsafe {
@@ -333,7 +354,7 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, material: Material
         let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
         let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
         let accent = persistent && backdrop == Backdrop::Acrylic && translucent;
-        let material = if glass || !translucent || accent {
+        let material = if !translucent || accent {
             DWMSBT_NONE
         } else {
             match backdrop {
@@ -377,28 +398,18 @@ pub fn apply_backdrop(hwnd: windows::Win32::Foundation::HWND, material: Material
         if !persistent {
             let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, None, false);
         }
-        let configure_alpha = |enabled: bool| {
-            DwmEnableBlurBehindWindow(
-                hwnd,
-                &DWM_BLURBEHIND {
-                    dwFlags: DWM_BB_ENABLE,
-                    fEnable: enabled.into(),
-                    ..Default::default()
-                },
-            )
-        };
-        let applied = if glass {
-            let _ = composition_accent(hwnd, Accent::Off, &palette);
-            // Modern DWM uses this flag for per-pixel window composition.
-            // The live scene shows through the render target's alpha.
-            configure_alpha(true).is_ok()
-        } else {
-            let _ = configure_alpha(false);
-            let composition = composition_accent(hwnd, if accent { Accent::Blur } else { Accent::Off }, &palette);
-            system && (!accent || composition)
-        };
+        let accent = accent || !system && backdrop == Backdrop::Acrylic && translucent;
+        let composition = composition_accent(hwnd, if accent { Accent::Blur } else { Accent::Off }, &palette);
+        let applied = if accent { composition } else { system };
         if !applied {
-            palette = Palette::for_material(material_key, false);
+            let solid = Palette::for_material(material_key, false);
+            palette = Palette {
+                // The live bitmap supplies its own backdrop. Keep attempting
+                // it while showing a solid fill if no Windows backdrop exists.
+                glass: palette.glass,
+                glass_rim: palette.glass_rim,
+                ..solid
+            };
         }
     }
     palette
@@ -413,6 +424,7 @@ pub fn apply_moving_backdrop(hwnd: windows::Win32::Foundation::HWND, material: M
         hwnd,
         MaterialKey {
             backdrop: Backdrop::Solid,
+            glass_live: false,
             ..material
         },
         true,
@@ -436,6 +448,27 @@ pub fn apply_moving_backdrop(hwnd: windows::Win32::Foundation::HWND, material: M
     }
 }
 
+/// Prepare the live backdrop for a hidden surface's first paint.
+pub fn prepare_glass(
+    hwnd: windows::Win32::Foundation::HWND,
+    rect: windows::Win32::Foundation::RECT,
+    dpi: u32,
+    palette: &Palette,
+    radius: f32,
+) -> bool {
+    palette
+        .glass
+        .is_none_or(|style| glass::prepare(hwnd, rect, dpi, style, radius, live_tint(palette)))
+}
+
+fn live_tint(palette: &Palette) -> D2D1_COLOR_F {
+    let mut tint = palette.background;
+    if let Some(style) = palette.glass {
+        tint.a = glass::tint_opacity(style.dark, style.controls[0]);
+    }
+    tint
+}
+
 /// The shared tint and hairline, in device-independent coordinates.
 pub fn paint_background(
     rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget,
@@ -443,6 +476,7 @@ pub fn paint_background(
     palette: &Palette,
     radius: f32,
     glass: &mut glass::Cache,
+    anchor: Option<windows::Win32::Foundation::RECT>,
 ) {
     let size = unsafe { rt.GetSize() };
     let (width, height) = (size.width, size.height);
@@ -452,40 +486,89 @@ pub fn paint_background(
         // DWM owns the antialiased outer silhouette. Fill through that edge:
         // a second rounded alpha mask exposes the theme acrylic between the
         // independently rasterized curves, especially with an opaque tint.
-        rt.Clear(Some(&palette.background));
-        if glass.paint(rt, palette.glass, radius) {
+        if glass.paint(rt, palette.glass, radius, live_tint(palette), anchor) {
             return;
         }
+        rt.Clear(Some(&palette.background));
         let (mut dpi, mut dpi_y) = (96.0, 96.0);
         rt.GetDpi(&mut dpi, &mut dpi_y);
         let pixel = 96.0 / dpi;
-        // DWMWCP_ROUND uses the native 8-DIP corner for every surface.
-        let radius = 8.0;
-        brush.SetColor(&D2D1_COLOR_F {
-            a: if palette.text.r > 0.5 { 0.14 } else { 0.12 },
-            ..palette.text
-        });
-        rt.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: pixel / 2.0,
-                    top: pixel / 2.0,
-                    right: width - pixel / 2.0,
-                    bottom: height - pixel / 2.0,
-                },
-                radiusX: (radius - pixel / 2.0).max(0.0),
-                radiusY: (radius - pixel / 2.0).max(0.0),
+        let pixels = rt.GetPixelSize();
+        let clipped = glass::window_clip_matches(rt.GetHwnd(), [pixels.width as i32, pixels.height as i32]);
+        let radius = if palette.is_glass() || anchor.is_some() || clipped {
+            radius
+        } else {
+            8.0
+        }
+        .min(width * 0.5)
+        .min(height * 0.5);
+        let rim = |inset| D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: inset,
+                top: inset,
+                right: width - inset,
+                bottom: height - inset,
             },
-            brush,
-            pixel,
-            None,
-        );
+            radiusX: (radius - inset).max(0.0),
+            radiusY: (radius - inset).max(0.0),
+        };
+        let border = if let Some(edge) = palette.glass_rim {
+            let inset = pixel * 1.5;
+            if width > 2.0 * inset && height > 2.0 * inset {
+                brush.SetColor(&rgba(0x000000, 0.08 + 0.14 * edge));
+                rt.DrawRoundedRectangle(&rim(inset), brush, pixel, None);
+            }
+            rgba(0xFFFFFF, 0.27 + 0.24 * edge)
+        } else {
+            D2D1_COLOR_F {
+                a: if palette.text.r > 0.5 { 0.14 } else { 0.12 },
+                ..palette.text
+            }
+        };
+        brush.SetColor(&border);
+        rt.DrawRoundedRectangle(&rim(pixel / 2.0), brush, pixel, None);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_glass_is_opt_in_and_respects_the_windows_transparency_mode() {
+        let material = MaterialKey {
+            dark: true,
+            backdrop: Backdrop::Acrylic,
+            tint: None,
+            palette: PortfolioPalette::LiquidGlass,
+            glass: [50; GLASS_CONTROLS.len()],
+            glass_live: false,
+            transparency: true,
+        };
+        let live = MaterialKey {
+            glass_live: true,
+            ..material
+        };
+        let acrylic = Palette::for_material(material, true);
+        assert!(acrylic.glass.is_none());
+        assert!(acrylic.glass_rim.is_some());
+        assert!(acrylic.background.a < 1.0);
+        let live_palette = Palette::for_material(live, true);
+        assert!(live_palette.glass.is_some());
+        assert!(live_palette.glass_rim.is_some());
+        let solid = Palette::for_material(live, false);
+        assert!(solid.glass.is_none());
+        assert!(solid.glass_rim.is_none());
+        assert_eq!(solid.background.a, 1.0);
+        let ordinary = Palette::for_material(
+            MaterialKey {
+                palette: PortfolioPalette::Windows,
+                ..material
+            },
+            true,
+        );
+        assert!(ordinary.glass_rim.is_none());
+    }
 
     #[test]
     fn tints_parse_with_and_without_alpha() {
@@ -603,7 +686,8 @@ pub struct MaterialKey {
     backdrop: Backdrop,
     tint: Option<Tint>,
     palette: PortfolioPalette,
-    glass: [u8; 5],
+    glass: [u8; GLASS_CONTROLS.len()],
+    glass_live: bool,
     transparency: bool,
 }
 
@@ -612,10 +696,11 @@ impl MaterialKey {
         let glass = config.palette == PortfolioPalette::LiquidGlass;
         Self {
             dark,
-            backdrop: if glass { Backdrop::Solid } else { config.backdrop },
+            backdrop: if glass { Backdrop::Acrylic } else { config.backdrop },
             tint: if glass { None } else { config.dock_tint() },
             palette: config.palette,
-            glass: if glass { config.glass } else { [0; 5] },
+            glass: if glass { config.glass } else { [0; GLASS_CONTROLS.len()] },
+            glass_live: glass && config.glass_live,
             transparency: transparency_available(),
         }
     }
