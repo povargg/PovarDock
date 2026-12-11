@@ -26,12 +26,14 @@ mod tray;
 mod window_previews;
 
 use crate::deferred::{Deferred, Queue};
+use crate::glass::Selection;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{
     CoTaskMemFree,
@@ -75,6 +77,11 @@ use crate::messages::WM_TRAY_CHANGED;
 /// Shows a notification icon's tooltip after a short hover.
 const TIP_TIMER: usize = 104;
 const TIP_MS: u32 = 450;
+const TIP_PREWARM_MS: u32 = 300;
+const TIP_GRACE_MS: u32 = 100;
+const FLYOUT_TIMER: usize = 105;
+const POPUP_GRACE_MS: u32 = 240;
+const DESKTOP_GLASS_GRACE_MS: u32 = 300;
 /// App menu commands. Pin and Unpin share one, as they did before.
 const MENU_PIN: usize = 1;
 const MENU_CLOSE: usize = 2;
@@ -358,6 +365,29 @@ enum Popup {
     Power = 4,
 }
 
+#[derive(Clone, Copy)]
+struct Opening {
+    show_at: Instant,
+    deadline: Instant,
+}
+
+impl Opening {
+    fn new(now: Instant, delay: u32, grace: u32) -> Self {
+        let show_at = now + Duration::from_millis(u64::from(delay));
+        Self {
+            show_at,
+            deadline: show_at + Duration::from_millis(u64::from(grace)),
+        }
+    }
+
+    fn timer_delay(self, now: Instant, ready: bool) -> Option<u32> {
+        if now < self.show_at {
+            return Some(self.show_at.duration_since(now).as_millis().max(1) as u32);
+        }
+        (!ready && now < self.deadline).then(|| self.deadline.duration_since(now).as_millis().clamp(1, 16) as u32)
+    }
+}
+
 struct WindowId {
     exe: String,
     aumid: Option<String>,
@@ -490,6 +520,7 @@ struct State {
     desktop_switched: Option<Instant>,
     /// The desktops the pill above the dock shows, while it shows.
     desktop_pill: Option<desktops::Desktops>,
+    desktop_hide_at: Option<Instant>,
     desktops: desktops::Desktops,
     /// The dock's left edge on screen, in physical pixels.
     left: i32,
@@ -503,6 +534,7 @@ struct State {
     /// Lists every notification icon above the chevron.
     flyout: HWND,
     flyout_open: bool,
+    flyout_opening: Option<(Opening, HWND)>,
     flyout_hover: Option<usize>,
     flyout_renderer: render::Renderer,
     power_popup: HWND,
@@ -513,6 +545,7 @@ struct State {
     /// What the pointer rests on, and the text the tooltip shows for it.
     tip_target: Option<tray::Tip>,
     tip_text: String,
+    tip_opening: Option<Opening>,
     window_previews: window_previews::Previews,
     /// Each window's program and app ID, read once and checked again after
     /// [`WINDOW_ID_TTL`]: reading an app ID asks the shell.
@@ -802,6 +835,7 @@ impl Dock {
             desktop_travel: 0,
             desktop_switched: None,
             desktop_pill: None,
+            desktop_hide_at: None,
             desktops: desktops::read(),
             left: 0,
             width: 0,
@@ -811,6 +845,7 @@ impl Dock {
             inline: Vec::new(),
             flyout: HWND::default(),
             flyout_open: false,
+            flyout_opening: None,
             flyout_hover: None,
             flyout_renderer: render::Renderer::new()?,
             power_popup: HWND::default(),
@@ -820,6 +855,7 @@ impl Dock {
             tip_renderer: render::Renderer::new()?,
             tip_target: None,
             tip_text: String::new(),
+            tip_opening: None,
             window_previews: window_previews::Previews::new()?,
             window_ids: HashMap::new(),
             app_matches: HashMap::new(),
@@ -996,10 +1032,10 @@ impl Dock {
         true
     }
 
-    pub fn draw_on(&mut self, rt: &windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget) -> Result<()> {
+    pub fn draw_on(&mut self, rt: &ID2D1HwndRenderTarget, selection: Option<&Selection>) -> Result<()> {
         // A render target belongs to this frame: skip it while busy and invalidate for a later paint.
         let result = if let Ok(mut s) = self.state.try_borrow_mut() {
-            s.paint(Some(rt))
+            s.paint(Some((rt, selection)))
         } else {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -1406,6 +1442,7 @@ impl Drop for Dock {
             let _ = KillTimer(Some(self.hwnd), REFRESH_TIMER);
             let _ = KillTimer(Some(self.hwnd), POLL_TIMER);
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
+            let _ = KillTimer(Some(self.hwnd), FLYOUT_TIMER);
             let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_TIMER);
             let _ = KillTimer(Some(self.hwnd), WINDOWS_HIDE_TIMER);
@@ -1451,7 +1488,7 @@ impl State {
         }
     }
 
-    fn paint(&mut self, rt: Option<&windows::Win32::Graphics::Direct2D::ID2D1HwndRenderTarget>) -> Result<()> {
+    fn paint(&mut self, shared: Option<(&ID2D1HwndRenderTarget, Option<&Selection>)>) -> Result<()> {
         if self.prewarm.is_some() {
             return Ok(());
         }
@@ -1505,8 +1542,8 @@ impl State {
             power_open: power_menu.is_some(),
             desktop: desktops.current,
         };
-        match rt {
-            Some(rt) => renderer.draw_on(rt, frame),
+        match shared {
+            Some((rt, selection)) => renderer.draw_on(rt, frame, selection),
             None => renderer.draw(hwnd, frame),
         }
     }
@@ -1516,6 +1553,10 @@ impl State {
             return;
         }
         self.material = Some(key);
+        self.hide_tip();
+        if self.flyout_opening.is_some() {
+            self.close_flyout();
+        }
         self.palette = crate::theme::apply_backdrop(self.hwnd, key, true);
         self.update_window_clip();
         unsafe {
@@ -1523,7 +1564,11 @@ impl State {
         }
         // Popups over the dock (flyouts, tooltips, window lists) wear the same color.
         for hwnd in [self.flyout, self.power_popup, self.tip, self.window_previews.hwnd] {
-            crate::theme::apply_backdrop(hwnd, key, hwnd == self.window_previews.hwnd);
+            crate::theme::apply_backdrop(hwnd, key, hwnd != self.power_popup);
+            if hwnd == self.flyout || hwnd == self.tip {
+                crate::glass::stop(hwnd);
+                self.update_popup_clip(hwnd);
+            }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -2352,16 +2397,38 @@ impl State {
         }
         if previous != (self.dpi, self.left, self.top, self.width, self.scroll, self.capacity) {
             self.hide_windows();
+            if let Some(desktops) = &self.desktop_pill {
+                if let Some(rect) = self.desktop_pill_rect(desktops)
+                    && self.place_popup(self.tip, rect)
+                {
+                    self.refresh_positioned_tip();
+                } else {
+                    self.hide_tip();
+                }
+            } else {
+                self.hide_tip();
+            }
         }
         // The chevron and icons move whenever the dock's width changes.
         if self.flyout_open {
-            self.layout_flyout();
+            if let Some(rect) = self.flyout_rect() {
+                let mut old = RECT::default();
+                let moved = unsafe { GetWindowRect(self.flyout, &mut old) }.is_err() || old != rect;
+                if moved && matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
+                    self.hide_tip();
+                }
+                if !self.place_popup(self.flyout, rect) {
+                    self.close_flyout();
+                } else if moved && self.flyout_opening.is_some() {
+                    self.step_flyout();
+                }
+                let _ = unsafe { InvalidateRect(Some(self.flyout), None, false) };
+            } else {
+                self.close_flyout();
+            }
         }
         if self.power_menu.is_some() {
             self.layout_power_popup();
-        }
-        if unsafe { IsWindowVisible(self.tip) }.as_bool() {
-            self.show_tip();
         }
         self.publish_rects();
     }
@@ -2439,7 +2506,7 @@ impl State {
                 rects.icons.insert(self.tray[index].icon.key(), rect);
             }
         }
-        if self.flyout_open {
+        if self.flyout_open && self.flyout_opening.is_none() {
             for (index, shown) in self.tray.iter().enumerate() {
                 rects.icons.insert(shown.icon.key(), self.cell_rect(index));
             }
@@ -2449,6 +2516,7 @@ impl State {
 
     /// Rereads the tray host's icons.
     fn sync_tray(&mut self) {
+        let prior_tip = self.tray_tip().map(|icon| (icon.key(), icon.tip.clone()));
         let icons = self.tray_host.as_ref().map(TrayHost::icons).unwrap_or_default();
         let size = tray::icon_size(self.dpi);
         (self.tray, self.inline) = tray::update(std::mem::take(&mut self.tray), icons, size);
@@ -2463,13 +2531,24 @@ impl State {
             // The desktop pill has nothing to do with the tray.
             None => false,
         };
-        if stale {
+        let prior_tip = prior_tip.as_ref().map(|(key, text)| (*key, text.as_str()));
+        let current_tip = self.tray_tip().map(|icon| (icon.key(), icon.tip.as_str()));
+        let replaced = prior_tip.map(|(key, _)| key) != current_tip.map(|(key, _)| key);
+        let refreshed = !stale && !replaced && prior_tip != current_tip;
+        if stale || replaced {
             self.hide_tip();
         }
         if self.tray_host.is_none() {
             self.close_flyout();
         }
         self.place();
+        if refreshed && !self.tip_text.is_empty() {
+            if self.place_tip() {
+                self.refresh_positioned_tip();
+            } else {
+                self.hide_tip();
+            }
+        }
         if self.held {
             self.apply_hold();
         }
@@ -2483,6 +2562,7 @@ impl State {
         if self.tray_host.is_none() && !matches!(self.hover_part, Some(logic::Part::Status | logic::Part::Icon(_))) {
             return;
         }
+        let previous = self.tip_target;
         if let Some(hover) = self.held_flyout {
             if !self.flyout_open {
                 self.open_flyout();
@@ -2497,7 +2577,13 @@ impl State {
                 _ => None,
             };
         }
-        self.show_tip();
+        if previous != self.tip_target {
+            self.hide_tip_window();
+            if self.tip_target.is_some() {
+                self.tip_opening = Some(Opening::new(Instant::now(), 0, POPUP_GRACE_MS));
+                self.step_tip();
+            }
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.flyout), None, false);
         }
@@ -2571,31 +2657,83 @@ impl State {
     }
 
     fn open_flyout(&mut self) {
+        let Some(rect) = self.flyout_rect() else { return };
         self.hide_tip();
         self.hide_windows();
+        if !self.place_popup(self.flyout, rect) {
+            return;
+        }
         self.flyout_open = true;
         self.flyout_hover = None;
-        self.layout_flyout();
-        unsafe {
-            let _ = ShowWindow(self.flyout, SW_SHOWNA);
-            // The click on the chevron lets Wisp take the foreground, which
-            // the flyout needs for Esc and to close on a click elsewhere.
-            if !self.held {
-                let _ = SetForegroundWindow(self.flyout);
+        self.flyout_opening = Some((Opening::new(Instant::now(), 0, POPUP_GRACE_MS), unsafe {
+            GetForegroundWindow()
+        }));
+        self.set_poll(POLL_MS);
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        self.step_flyout();
+    }
+
+    fn step_flyout(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.hwnd), FLYOUT_TIMER) };
+        let Some((opening, foreground)) = self.flyout_opening else {
+            return;
+        };
+        if self.flyout_opening_interrupted(foreground) {
+            self.close_flyout();
+            return;
+        }
+        let ready = self.prepare_popup(self.flyout);
+        if let Some(delay) = opening.timer_delay(Instant::now(), ready)
+            && unsafe { SetTimer(Some(self.hwnd), FLYOUT_TIMER, delay, None) } != 0
+        {
+            return;
+        }
+        self.flyout_opening = None;
+        if !self.present_popup(self.flyout) {
+            self.close_flyout();
+            return;
+        }
+        // The chevron click grants foreground access so Escape and outside
+        // clicks can dismiss the flyout, as with the Windows taskbar.
+        if !self.held {
+            let current = unsafe { GetForegroundWindow() };
+            if current != self.flyout {
+                if self.flyout_opening_interrupted(foreground) {
+                    self.close_flyout();
+                    return;
+                }
+                let _ = unsafe { SetForegroundWindow(self.flyout) };
             }
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
         self.publish_rects();
     }
 
+    fn flyout_opening_interrupted(&self, foreground: HWND) -> bool {
+        if self.held {
+            return false;
+        }
+        unsafe {
+            if GetForegroundWindow() != foreground || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 {
+                return true;
+            }
+            if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 && GetAsyncKeyState(VK_RBUTTON.0 as i32) >= 0 {
+                return false;
+            }
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_err() {
+                return false;
+            }
+            let hit = WindowFromPoint(cursor);
+            hit != self.hwnd && hit != self.flyout
+        }
+    }
+
     /// Sizes the flyout to its icons and centers it above the chevron.
-    fn layout_flyout(&mut self) {
+    fn flyout_rect(&self) -> Option<RECT> {
         let scale = self.dpi as f32 / 96.0;
         let (width, height) = logic::flyout_size(self.tray.len());
         let (width, height) = ((width * scale).round() as i32, (height * scale).round() as i32);
-        let Some(chevron) = self.part_rect(logic::Part::Chevron) else {
-            return;
-        };
+        let chevron = self.part_rect(logic::Part::Chevron)?;
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -2609,10 +2747,12 @@ impl State {
             .min(monitor.right - margin - width)
             .max(monitor.left + margin);
         let y = self.top - margin - height;
-        unsafe {
-            let _ = SetWindowPos(self.flyout, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE);
-            let _ = InvalidateRect(Some(self.flyout), None, false);
-        }
+        Some(RECT {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        })
     }
 
     fn close_flyout(&mut self) {
@@ -2620,15 +2760,133 @@ impl State {
             return;
         }
         self.flyout_open = false;
+        self.flyout_opening = None;
         self.flyout_hover = None;
         if matches!(self.tip_target, Some(tray::Tip::Flyout(_))) {
             self.hide_tip();
         }
         unsafe {
+            let _ = KillTimer(Some(self.hwnd), FLYOUT_TIMER);
             let _ = ShowWindow(self.flyout, SW_HIDE);
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+        crate::glass::stop(self.flyout);
         self.publish_rects();
+    }
+
+    fn place_popup(&self, hwnd: HWND, rect: RECT) -> bool {
+        let mut old = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut old) }.is_err() || old != rect {
+            // A visible popup can keep its live pixels through a resize.
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                crate::glass::stop(hwnd);
+            }
+            if unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOACTIVATE,
+                )
+            }
+            .is_err()
+            {
+                return false;
+            }
+        }
+        self.update_popup_clip(hwnd);
+        true
+    }
+
+    fn update_popup_clip(&self, hwnd: HWND) {
+        let mut client = RECT::default();
+        let clip = if self.palette.glass.is_some() && unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+            Some(([client.right, client.bottom], self.dpi, render::BACKGROUND_RADIUS))
+        } else {
+            None
+        };
+        crate::glass::set_window_clip(hwnd, clip);
+    }
+
+    fn prepare_popup(&self, hwnd: HWND) -> bool {
+        if self.palette.glass.is_none() {
+            return true;
+        }
+        let mut rect = RECT::default();
+        let mut origin = POINT::default();
+        if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() || !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool()
+        {
+            return true;
+        }
+        rect.left += origin.x;
+        rect.right += origin.x;
+        rect.top += origin.y;
+        rect.bottom += origin.y;
+        crate::theme::prepare_glass(hwnd, rect, self.dpi, &self.palette, render::BACKGROUND_RADIUS)
+    }
+
+    fn paint_popup(&mut self, hwnd: HWND, prepared: bool) -> bool {
+        let result = if hwnd == self.tip {
+            if let Some(pill) = &self.desktop_pill {
+                self.tip_renderer.draw_desktops(
+                    hwnd,
+                    self.dpi,
+                    &self.palette,
+                    (pill.current, pill.names.len()),
+                    &pill.label(),
+                    prepared,
+                )
+            } else {
+                self.tip_renderer
+                    .draw_tip(hwnd, self.dpi, &self.palette, &self.tip_text, prepared)
+            }
+        } else {
+            self.flyout_renderer.draw_flyout(
+                hwnd,
+                &render::FlyoutFrame {
+                    dpi: self.dpi,
+                    palette: &self.palette,
+                    tray: &self.tray,
+                    hover: self.flyout_hover,
+                    prepared,
+                },
+            )
+        };
+        if let Err(error) = result {
+            eprintln!("Dock popup paint: {error}");
+            return false;
+        }
+        true
+    }
+
+    fn present_popup(&mut self, hwnd: HWND) -> bool {
+        if self.palette.glass.is_some() && !self.paint_popup(hwnd, true) {
+            return false;
+        }
+        if unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+        }
+        .is_err()
+        {
+            return false;
+        }
+        // A Direct2D HWND target can defer the hidden presentation.
+        if !self.paint_popup(hwnd, false) {
+            return false;
+        }
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+        true
     }
 
     /// Sends a gesture on `tray[index]` to its app, as Explorer would.
@@ -2675,17 +2933,40 @@ impl State {
     fn hover_tip(&mut self, target: Option<tray::Tip>) {
         // The open flyout already shows what the chevron's tooltip offers.
         let target = target.filter(|&t| !(t == tray::Tip::Chevron && self.flyout_open || self.power_menu.is_some()));
-        if self.tip_target == target || self.held {
+        if self.tip_target == target || self.held || (self.desktop_pill.is_some() && self.tip_opening.is_some()) {
             return;
         }
         self.hide_tip();
         self.tip_target = target;
         if target.is_some() {
             self.hide_windows();
-            unsafe {
-                SetTimer(Some(self.hwnd), TIP_TIMER, TIP_MS, None);
-            }
+            let lead = self.tip_prewarm_lead();
+            let grace = if lead > 0 { TIP_GRACE_MS } else { 0 };
+            self.tip_opening = Some(Opening::new(Instant::now(), TIP_MS, grace));
+            self.arm_tip(TIP_MS - lead);
         }
+    }
+
+    fn tip_prewarm_lead(&self) -> u32 {
+        if self.palette.glass.is_some()
+            && matches!(
+                self.tip_target,
+                Some(tray::Tip::Chevron | tray::Tip::Inline(_) | tray::Tip::Flyout(_))
+            )
+        {
+            TIP_PREWARM_MS
+        } else {
+            0
+        }
+    }
+
+    fn tray_tip(&self) -> Option<&tray_host::Icon> {
+        let index = match self.tip_target? {
+            tray::Tip::Inline(position) => *self.inline.get(position)?,
+            tray::Tip::Flyout(index) => index,
+            _ => return None,
+        };
+        Some(&self.tray.get(index)?.icon)
     }
 
     /// The item in a visible slot.
@@ -2695,16 +2976,65 @@ impl State {
 
     fn hide_tip(&mut self) {
         self.tip_target = None;
+        self.hide_tip_window();
+    }
+
+    fn hide_tip_window(&mut self) {
         self.desktop_pill = None;
+        self.desktop_hide_at = None;
+        self.tip_text.clear();
+        self.tip_opening = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), DESKTOP_TIMER);
             let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
             let _ = ShowWindow(self.tip, SW_HIDE);
         }
+        crate::glass::stop(self.tip);
     }
 
-    /// Shows the tooltip above what the pointer rests on.
-    fn show_tip(&mut self) {
+    fn arm_tip(&mut self, delay: u32) {
+        if unsafe { SetTimer(Some(self.hwnd), TIP_TIMER, delay, None) } == 0 {
+            self.hide_tip();
+        }
+    }
+
+    fn step_tip(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.hwnd), TIP_TIMER) };
+        let Some(opening) = self.tip_opening else { return };
+        let now = Instant::now();
+        let prepare_at = opening.show_at - Duration::from_millis(u64::from(self.tip_prewarm_lead()));
+        if now < prepare_at {
+            self.arm_tip(prepare_at.duration_since(now).as_millis().max(1) as u32);
+            return;
+        }
+        if self.desktop_pill.is_none() && self.tip_text.is_empty() && !self.place_tip() {
+            self.hide_tip();
+            return;
+        }
+        let ready = self.prepare_popup(self.tip);
+        if let Some(delay) = opening.timer_delay(Instant::now(), ready) {
+            self.arm_tip(delay);
+            return;
+        }
+        self.tip_opening = None;
+        if !self.present_popup(self.tip) {
+            self.hide_tip();
+        } else if self.desktop_pill.is_some() {
+            self.arm_desktop_hide();
+        }
+    }
+
+    fn refresh_positioned_tip(&mut self) {
+        if self.tip_opening.is_some() {
+            self.step_tip();
+        } else if unsafe { IsWindowVisible(self.tip) }.as_bool() {
+            self.paint_popup(self.tip, false);
+            let _ = unsafe { InvalidateRect(Some(self.tip), None, false) };
+        }
+    }
+
+    /// Positions the tooltip above what the pointer rests on.
+    fn place_tip(&mut self) -> bool {
         if matches!(self.tip_target, Some(tray::Tip::Status(_)))
             && self.visible
             && self.revealed
@@ -2713,9 +3043,6 @@ impl State {
         {
             // Hovering wants fresh details, but not a read on every redraw.
             self.refresh_radios(status::RADIO_HOVER);
-        }
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
         }
         let (text, anchor) = match self.tip_target {
             Some(tray::Tip::Status(part)) => (
@@ -2740,25 +3067,22 @@ impl State {
                 (label, self.part_rect(part))
             }
             Some(tray::Tip::Inline(i)) => (
-                self.inline
-                    .get(i)
-                    .map(|&i| self.tray[i].icon.tip.clone())
-                    .unwrap_or_default(),
+                self.tray_tip().map(|icon| icon.tip.clone()).unwrap_or_default(),
                 self.part_rect(logic::Part::Tray(i)),
             ),
             Some(tray::Tip::Flyout(i)) => (
-                self.tray.get(i).map(|shown| shown.icon.tip.clone()).unwrap_or_default(),
+                self.tray_tip().map(|icon| icon.tip.clone()).unwrap_or_default(),
                 Some(self.cell_rect(i)),
             ),
-            None => return,
+            None => return false,
         };
         let text = text.trim().to_string();
         let Some(anchor) = anchor.filter(|_| !text.is_empty()) else {
-            return;
+            return false;
         };
         let scale = self.dpi as f32 / 96.0;
         let Ok((width, height)) = self.tip_renderer.measure_tip(&text, TIP_MAX) else {
-            return;
+            return false;
         };
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let mut info = MONITORINFO {
@@ -2772,19 +3096,20 @@ impl State {
         let x = ((anchor.left + anchor.right - width) / 2)
             .min(info.rcMonitor.right - gap - width)
             .max(info.rcMonitor.left + gap);
-        self.tip_text = text;
-        unsafe {
-            let _ = SetWindowPos(
-                self.tip,
-                Some(HWND_TOPMOST),
-                x,
-                anchor.top - gap - height,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = InvalidateRect(Some(self.tip), None, false);
+        let bottom = anchor.top - gap;
+        if !self.place_popup(
+            self.tip,
+            RECT {
+                left: x,
+                top: bottom - height,
+                right: x + width,
+                bottom,
+            },
+        ) {
+            return false;
         }
+        self.tip_text = text;
+        true
     }
 
     /// Offers the taskbar for icons the dock lacks, and Windows' settings
@@ -2908,32 +3233,67 @@ impl State {
     /// Shows the desktops in a pill above the dock for a moment.
     fn show_desktops(&mut self, desktops: desktops::Desktops) {
         self.hide_windows();
-        self.tip_target = None;
-        let name = desktops.label();
-        let Ok((width, height)) = self.tip_renderer.measure_desktops(desktops.names.len(), &name) else {
+        let Some(rect) = self.desktop_pill_rect(&desktops) else {
             return;
         };
+        let visible = self.desktop_pill.is_some() && unsafe { IsWindowVisible(self.tip) }.as_bool();
+        let opening = self.tip_opening.filter(|_| self.desktop_pill.is_some());
+        if self.desktop_pill.is_none() {
+            self.hide_tip();
+        }
+        if !self.place_popup(self.tip, rect) {
+            self.hide_tip();
+            return;
+        }
+        self.desktop_pill = Some(desktops);
+        if visible {
+            self.refresh_positioned_tip();
+            self.arm_desktop_hide();
+        } else {
+            self.tip_opening = Some(opening.unwrap_or_else(|| Opening::new(Instant::now(), 0, DESKTOP_GLASS_GRACE_MS)));
+            self.step_tip();
+        }
+    }
+
+    fn desktop_pill_rect(&self, desktops: &desktops::Desktops) -> Option<RECT> {
+        let (width, height) = self
+            .tip_renderer
+            .measure_desktops(desktops.names.len(), &desktops.label())
+            .ok()?;
         let scale = self.dpi as f32 / 96.0;
         let (width, height) = ((width * scale).ceil() as i32, (height * scale).ceil() as i32);
         let gap = (6.0 * scale).round() as i32;
-        self.desktop_pill = Some(desktops);
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIP_TIMER);
-            let mut dock = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut dock);
-            let _ = SetWindowPos(
-                self.tip,
-                Some(HWND_TOPMOST),
-                (dock.left + dock.right - width) / 2,
-                self.top - gap - height,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let _ = InvalidateRect(Some(self.tip), None, false);
-            if !self.held {
-                SetTimer(Some(self.hwnd), DESKTOP_TIMER, DESKTOP_PILL_MS, None);
-            }
+        let mut dock = RECT::default();
+        let left = if unsafe { GetWindowRect(self.hwnd, &mut dock) }.is_ok() {
+            (dock.left + dock.right - width) / 2
+        } else {
+            self.left + (self.width - width) / 2
+        };
+        let bottom = self.top - gap;
+        Some(RECT {
+            left,
+            top: bottom - height,
+            right: left + width,
+            bottom,
+        })
+    }
+
+    fn arm_desktop_hide(&mut self) {
+        if !self.held {
+            self.desktop_hide_at = Some(Instant::now() + Duration::from_millis(u64::from(DESKTOP_PILL_MS)));
+            let _ = unsafe { SetTimer(Some(self.hwnd), DESKTOP_TIMER, DESKTOP_PILL_MS, None) };
+        }
+    }
+
+    fn step_desktop_hide(&mut self) {
+        let _ = unsafe { KillTimer(Some(self.hwnd), DESKTOP_TIMER) };
+        let Some(deadline) = self.desktop_hide_at else { return };
+        let now = Instant::now();
+        if now < deadline {
+            let delay = deadline.duration_since(now).as_millis().max(1) as u32;
+            let _ = unsafe { SetTimer(Some(self.hwnd), DESKTOP_TIMER, delay, None) };
+        } else {
+            self.hide_tip();
         }
     }
 
@@ -2972,8 +3332,11 @@ impl State {
     }
 
     fn refresh_status_tip(&mut self) {
-        if matches!(self.tip_target, Some(tray::Tip::Status(_))) && unsafe { IsWindowVisible(self.tip) }.as_bool() {
-            self.show_tip();
+        if matches!(self.tip_target, Some(tray::Tip::Status(_)))
+            && unsafe { IsWindowVisible(self.tip) }.as_bool()
+            && self.place_tip()
+        {
+            let _ = unsafe { InvalidateRect(Some(self.tip), None, false) };
         }
     }
 
@@ -3675,14 +4038,15 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
                 WM_TIMER if wp.0 == TIP_TIMER => {
-                    s.show_tip();
+                    s.step_tip();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wp.0 == FLYOUT_TIMER => {
+                    s.step_flyout();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == DESKTOP_TIMER => {
-                    let _ = KillTimer(Some(hwnd), DESKTOP_TIMER);
-                    if s.desktop_pill.take().is_some() {
-                        let _ = ShowWindow(s.tip, SW_HIDE);
-                    }
+                    s.step_desktop_hide();
                     return LRESULT(0);
                 }
                 WM_TIMER if wp.0 == WINDOWS_TIMER => {
@@ -4004,34 +4368,10 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             WM_PAINT => {
                 let mut paint = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut paint);
-                let State {
-                    tray,
-                    palette,
-                    dpi,
-                    flyout_hover,
-                    flyout_renderer,
-                    tip_renderer,
-                    tip_text,
-                    desktop_pill,
-                    ..
-                } = &mut *s;
-                let result = if let Some(pill) = desktop_pill.as_ref().filter(|_| tip) {
-                    tip_renderer.draw_desktops(hwnd, *dpi, palette, (pill.current, pill.names.len()), &pill.label())
-                } else if tip {
-                    tip_renderer.draw_tip(hwnd, *dpi, palette, tip_text)
-                } else {
-                    flyout_renderer.draw_flyout(
-                        hwnd,
-                        &render::FlyoutFrame {
-                            dpi: *dpi,
-                            palette,
-                            tray,
-                            hover: *flyout_hover,
-                        },
-                    )
-                };
-                if let Err(error) = result {
-                    eprintln!("Dock popup paint: {error}");
+                // Capture invalidates hidden popups too. Only the opening
+                // path can paint a prepared frame without ending its lease.
+                if IsWindowVisible(hwnd).as_bool() {
+                    s.paint_popup(hwnd, false);
                 }
                 let _ = EndPaint(hwnd, &paint);
                 return LRESULT(0);
@@ -4086,7 +4426,7 @@ unsafe fn popup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             WM_CLOSE_FLYOUT => {
                 // A held demo flyout stays for its screenshot.
-                if !s.held && GetForegroundWindow() != hwnd {
+                if !s.held && s.flyout_opening.is_none() && GetForegroundWindow() != hwnd {
                     s.close_flyout();
                 }
                 return LRESULT(0);
@@ -4192,6 +4532,35 @@ fn power_popup_message(cell: &StateCell, hwnd: HWND, msg: u32, wp: WPARAM, lp: L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_openings_keep_the_hover_and_expire_the_capture_wait() {
+        let now = Instant::now();
+        let hover = Opening::new(now, TIP_MS, 100);
+        assert_eq!(hover.timer_delay(now, true), Some(TIP_MS));
+        assert_eq!(hover.timer_delay(now + Duration::from_millis(450), true), None);
+        assert_eq!(hover.timer_delay(now + Duration::from_millis(450), false), Some(16));
+        assert_eq!(hover.timer_delay(now + Duration::from_millis(550), false), None);
+
+        let immediate = Opening::new(now, 0, 240);
+        assert_eq!(immediate.timer_delay(now, true), None);
+        assert_eq!(immediate.timer_delay(now, false), Some(16));
+        assert_eq!(immediate.timer_delay(now + Duration::from_millis(235), false), Some(5));
+        assert_eq!(immediate.timer_delay(now + Duration::from_millis(240), false), None);
+
+        let desktop = Opening::new(now, 0, DESKTOP_GLASS_GRACE_MS);
+        assert_eq!(desktop.timer_delay(now + Duration::from_millis(250), true), None);
+        assert_eq!(desktop.timer_delay(now + Duration::from_millis(250), false), Some(16));
+        assert_eq!(desktop.timer_delay(now + Duration::from_millis(300), false), None);
+    }
+
+    #[test]
+    fn a_replacement_hover_ignores_the_previous_hover_deadline() {
+        let now = Instant::now();
+        let previous_due = now + Duration::from_millis(u64::from(TIP_MS));
+        let replacement = Opening::new(now + Duration::from_millis(90), TIP_MS, 0);
+        assert_eq!(replacement.timer_delay(previous_due, true), Some(90));
+    }
 
     #[test]
     fn shared_surface_routes_radio_results_to_the_dock() {

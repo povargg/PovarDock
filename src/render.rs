@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
+use crate::glass::Selection;
 use crate::indexer::IconPixels;
 use crate::search::{Kind, ResultItem};
 use crate::surface::nav::{self, Rect};
@@ -282,7 +283,7 @@ impl Renderer {
         &mut self,
         hwnd: HWND,
         frame: &Frame,
-        dock: impl FnOnce(&ID2D1HwndRenderTarget) -> Result<()>,
+        dock: impl FnOnce(&ID2D1HwndRenderTarget, Option<&Selection>) -> Result<()>,
     ) -> Result<()> {
         if self.target.is_none() {
             self.target = Some(self.create_target(hwnd)?);
@@ -293,7 +294,15 @@ impl Renderer {
         let result = unsafe {
             rt.BeginDraw();
             self.stops.clear();
-            crate::theme::paint_background(&rt, &target.brush, frame.palette, frame.radius, &mut target.glass, None);
+            let painted = crate::theme::paint_background(
+                &rt,
+                &target.brush,
+                frame.palette,
+                frame.radius,
+                &mut target.glass,
+                None,
+            );
+            let selection = target.glass.selection(&rt, painted);
             let size = rt.GetSize();
             let (width, height) = frame.content_size.unwrap_or((size.width, size.height));
             let (x, y) = crate::morph::content_offset(size.width, size.height, width, height);
@@ -306,7 +315,11 @@ impl Renderer {
             if frame.dock_opacity > 0.0 && frame.dock_opacity < 1.0 {
                 rt.PushLayer(&layer(frame.dock_opacity), None);
             }
-            let dock_result = if frame.dock_opacity > 0.0 { dock(&rt) } else { Ok(()) };
+            let dock_result = if frame.dock_opacity > 0.0 {
+                dock(&rt, selection.as_ref())
+            } else {
+                Ok(())
+            };
             if frame.dock_opacity > 0.0 && frame.dock_opacity < 1.0 {
                 rt.PopLayer();
             }
@@ -315,13 +328,17 @@ impl Renderer {
             }
             rt.SetTransform(&Matrix3x2::translation(x, y));
             let drawn = if frame.opacity > 0.0 {
-                draw_frame(&self.dwrite, &self.formats, target, &mut self.input_scroll, frame).and_then(|()| {
-                    match &frame.surface {
-                        Some(surface) => {
-                            draw_surface(&self.dwrite, &self.formats, target, frame, surface, &mut self.stops)
-                        }
-                        None => Ok(()),
-                    }
+                draw_frame(
+                    &self.dwrite,
+                    &self.formats,
+                    target,
+                    &mut self.input_scroll,
+                    frame,
+                    selection.as_ref(),
+                )
+                .and_then(|()| match &frame.surface {
+                    Some(surface) => draw_surface(&self.dwrite, &self.formats, target, frame, surface, &mut self.stops),
+                    None => Ok(()),
                 })
             } else {
                 Ok(())
@@ -522,6 +539,7 @@ unsafe fn draw_frame(
     t: &mut Target,
     input_scroll: &mut f32,
     f: &Frame,
+    selection: Option<&Selection>,
 ) -> Result<()> {
     unsafe {
         let rt: &ID2D1RenderTarget = &t.rt;
@@ -630,11 +648,13 @@ unsafe fn draw_frame(
                 let selected = index == f.selected;
 
                 if selected {
-                    brush.SetColor(&p.row_selected);
-                    rt.FillRoundedRectangle(
-                        &rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0),
-                        brush,
-                    );
+                    let shape = rounded(rect(PAD, top + 1.0, width - PAD, top + ROW_H - 1.0), 6.0);
+                    if let Some(selection) = selection {
+                        selection.paint(&t.rt, &shape);
+                    } else {
+                        brush.SetColor(&p.row_selected);
+                        rt.FillRoundedRectangle(&shape, brush);
+                    }
                     rt.FillRoundedRectangle(&rounded(rect(PAD, mid - 9.0, PAD + 3.0, mid + 9.0), 1.5), accent);
                 }
 

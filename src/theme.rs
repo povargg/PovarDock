@@ -481,8 +481,8 @@ pub fn paint_background(
     radius: f32,
     glass: &mut glass::Cache,
     anchor: Option<windows::Win32::Foundation::RECT>,
-) {
-    paint_background_with(rt, brush, palette, radius, glass, anchor, false);
+) -> bool {
+    paint_background_with(rt, brush, palette, radius, glass, anchor, false)
 }
 
 pub fn paint_prepared_background(
@@ -504,7 +504,7 @@ fn paint_background_with(
     glass: &mut glass::Cache,
     anchor: Option<windows::Win32::Foundation::RECT>,
     prepared: bool,
-) {
+) -> bool {
     let size = unsafe { rt.GetSize() };
     let (width, height) = (size.width, size.height);
     use windows::Win32::Graphics::Direct2D::Common::*;
@@ -520,7 +520,7 @@ fn paint_background_with(
             glass.paint(rt, palette.glass, radius, tint, anchor)
         };
         if painted {
-            return;
+            return true;
         }
         let (mut dpi, mut dpi_y) = (96.0, 96.0);
         rt.GetDpi(&mut dpi, &mut dpi_y);
@@ -568,6 +568,7 @@ fn paint_background_with(
         brush.SetColor(&border);
         rt.DrawRoundedRectangle(&rim(pixel / 2.0), brush, pixel, None);
     }
+    false
 }
 
 #[cfg(test)]

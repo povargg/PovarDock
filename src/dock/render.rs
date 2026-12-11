@@ -4,6 +4,7 @@ use super::logic::Part;
 use super::status::Status;
 use super::tray::Shown;
 use super::{Item, logic};
+use crate::glass::Selection;
 use crate::indexer::IconPixels;
 use crate::theme::Palette;
 use crate::tray_host::Key;
@@ -152,6 +153,7 @@ pub struct FlyoutFrame<'a> {
     pub palette: &'a Palette,
     pub tray: &'a [Shown],
     pub hover: Option<usize>,
+    pub prepared: bool,
 }
 
 pub(super) struct WindowPreviews<'a> {
@@ -280,12 +282,14 @@ impl Renderer {
     pub fn draw(&mut self, hwnd: HWND, frame: &Frame) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
         self.paint(hwnd, frame.dpi, frame.palette, |target, formats| {
-            background(target, frame.palette, frame.corner_radius, Some(frame.glass_anchor));
-            unsafe { draw(target, formats, frame) }.and_then(|()| draw_status(target, formats, frame))
+            let painted = background(target, frame.palette, frame.corner_radius, Some(frame.glass_anchor));
+            let selection = target.glass.selection(&target.rt, painted);
+            unsafe { draw(target, formats, frame, selection.as_ref()) }
+                .and_then(|()| draw_status(target, formats, frame, selection.as_ref()))
         })
     }
 
-    pub fn draw_on(&mut self, rt: &ID2D1HwndRenderTarget, frame: &Frame) -> Result<()> {
+    pub fn draw_on(&mut self, rt: &ID2D1HwndRenderTarget, frame: &Frame, selection: Option<&Selection>) -> Result<()> {
         self.update_formats(frame.layout_scale)?;
         if self.shared_target.as_ref().is_none_or(|t| t.rt != *rt) {
             self.shared_target = Some(Target {
@@ -298,7 +302,8 @@ impl Renderer {
             });
         }
         let target = self.shared_target.as_mut().unwrap();
-        unsafe { draw(target, &self.formats, frame) }.and_then(|()| draw_status(target, &self.formats, frame))
+        unsafe { draw(target, &self.formats, frame, selection) }
+            .and_then(|()| draw_status(target, &self.formats, frame, selection))
     }
 
     fn update_formats(&mut self, scale: f32) -> Result<()> {
@@ -365,9 +370,9 @@ impl Renderer {
         })
     }
 
-    pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str) -> Result<()> {
+    pub fn draw_tip(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, tip: &str, prepared: bool) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, BACKGROUND_RADIUS, None);
+            popup_background(target, palette, prepared);
             let size = unsafe { target.rt.GetSize() };
             unsafe { target.brush.SetColor(&palette.text) };
             text(
@@ -398,18 +403,7 @@ impl Renderer {
     /// Draws the cards underneath the thumbnails composed by DWM.
     pub fn draw_windows(&mut self, hwnd: HWND, dpi: u32, palette: &Palette, frame: WindowPreviews<'_>) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            if frame.prepared {
-                crate::theme::paint_prepared_background(
-                    &target.rt,
-                    &target.brush,
-                    palette,
-                    BACKGROUND_RADIUS,
-                    &mut target.glass,
-                    None,
-                );
-            } else {
-                background(target, palette, BACKGROUND_RADIUS, None);
-            }
+            popup_background(target, palette, frame.prepared);
             let dip_rect = |area: RECT| rect(area.left as f32, area.top as f32, area.right as f32, area.bottom as f32);
             for (index, entry) in frame.entries.iter().enumerate() {
                 let card = dip_rect(frame.layout.card(index));
@@ -470,9 +464,10 @@ impl Renderer {
         palette: &Palette,
         (current, count): (usize, usize),
         name: &str,
+        prepared: bool,
     ) -> Result<()> {
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, BACKGROUND_RADIUS, None);
+            popup_background(target, palette, prepared);
             let size = unsafe { target.rt.GetSize() };
             let middle = size.height / 2.0;
             let mut x = DESKTOP_PAD;
@@ -607,27 +602,43 @@ fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
 }
 
 /// The rounded highlight behind a hovered or active slot or part.
-fn tile(target: &Target, frame: &Frame, left: f32, right: f32, color: &D2D1_COLOR_F) {
+fn tile(
+    target: &Target,
+    frame: &Frame,
+    selection: Option<&Selection>,
+    left: f32,
+    right: f32,
+    active: bool,
+    hovered: bool,
+) {
+    let shape = rounded(
+        frame.snap_rect(
+            left,
+            TILE_TOP * frame.layout_scale,
+            right,
+            TILE_BOTTOM * frame.layout_scale,
+        ),
+        TILE_RADIUS * frame.layout_scale,
+    );
+    if let Some(selection) = selection {
+        selection.paint(&target.rt, &shape);
+        return;
+    }
     unsafe {
-        target.brush.SetColor(color);
-        target.rt.FillRoundedRectangle(
-            &rounded(
-                frame.snap_rect(
-                    left,
-                    TILE_TOP * frame.layout_scale,
-                    right,
-                    TILE_BOTTOM * frame.layout_scale,
-                ),
-                TILE_RADIUS * frame.layout_scale,
-            ),
-            &target.brush,
-        );
+        if active {
+            target.brush.SetColor(&frame.palette.tile);
+            target.rt.FillRoundedRectangle(&shape, &target.brush);
+        }
+        if hovered {
+            target.brush.SetColor(&frame.palette.row_selected);
+            target.rt.FillRoundedRectangle(&shape, &target.brush);
+        }
     }
 }
 
 /// DWM rounds the corners and draws the backdrop; this only tints it.
-fn background(target: &mut Target, palette: &Palette, radius: f32, anchor: Option<RECT>) {
-    crate::theme::paint_background(&target.rt, &target.brush, palette, radius, &mut target.glass, anchor);
+fn background(target: &mut Target, palette: &Palette, radius: f32, anchor: Option<RECT>) -> bool {
+    crate::theme::paint_background(&target.rt, &target.brush, palette, radius, &mut target.glass, anchor)
 }
 
 /// Draws a notification icon centered on (`x`, `y`). Its pixels are made
@@ -671,8 +682,23 @@ fn tray_icon(target: &mut Target, dpi: u32, shown: &Shown, x: f32, y: f32) -> Re
     Ok(())
 }
 
+fn popup_background(target: &mut Target, palette: &Palette, prepared: bool) {
+    if prepared {
+        crate::theme::paint_prepared_background(
+            &target.rt,
+            &target.brush,
+            palette,
+            BACKGROUND_RADIUS,
+            &mut target.glass,
+            None,
+        );
+    } else {
+        background(target, palette, BACKGROUND_RADIUS, None);
+    }
+}
+
 fn draw_flyout(target: &mut Target, frame: &FlyoutFrame) -> Result<()> {
-    background(target, frame.palette, BACKGROUND_RADIUS, None);
+    popup_background(target, frame.palette, frame.prepared);
     target
         .tray
         .retain(|key, _| frame.tray.iter().any(|shown| shown.icon.key() == *key));
@@ -720,7 +746,7 @@ fn separator(target: &Target, frame: &Frame, x: f32) {
     }
 }
 
-unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<()> {
+unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame, selection: Option<&Selection>) -> Result<()> {
     unsafe {
         let Frame {
             palette: p,
@@ -747,22 +773,16 @@ unsafe fn draw(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             let slot = logic::slot(frame.layout_scale);
             let item = index.checked_sub(1).and_then(|i| items.get(i + scroll));
             let active = item.is_some_and(|item| item.windows.iter().any(|window| window.hwnd == foreground));
-            if active {
+            let hovered = *hover == Some(index);
+            if active || hovered {
                 tile(
                     target,
                     frame,
+                    selection,
                     x + 2.0 * frame.layout_scale,
                     x + slot - 2.0 * frame.layout_scale,
-                    &p.tile,
-                );
-            }
-            if *hover == Some(index) {
-                tile(
-                    target,
-                    frame,
-                    x + 2.0 * frame.layout_scale,
-                    x + slot - 2.0 * frame.layout_scale,
-                    &p.row_selected,
+                    active,
+                    hovered,
                 );
             }
             let progress = frame.hover_levels.get(index).copied().unwrap_or(0.0);
@@ -878,7 +898,7 @@ fn text(
     }
 }
 
-/// Thin contrast edging makes the clock and controls readable over a changing scene.
+/// Light Live Glass uses subtle contrast edging over a changing scene.
 fn control_text(
     rt: &ID2D1HwndRenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -888,7 +908,8 @@ fn control_text(
     palette: &Palette,
     color: D2D1_COLOR_F,
 ) {
-    if palette.glass.is_some() {
+    let dark_glass = palette.glass.map(|style| style.dark);
+    if dark_glass == Some(false) {
         unsafe {
             brush.SetColor(&D2D1_COLOR_F {
                 a: 0.80,
@@ -905,6 +926,16 @@ fn control_text(
             );
         }
     }
+    let color = if dark_glass == Some(true) {
+        D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: color.a,
+        }
+    } else {
+        color
+    };
     unsafe { brush.SetColor(&color) };
     text(rt, brush, format, label, area);
 }
@@ -927,7 +958,7 @@ fn battery_glyph(percent: u32, charging: bool) -> String {
 }
 
 /// A separator, the status matrix and the two-line clock.
-fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<()> {
+fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame, selection: Option<&Selection>) -> Result<()> {
     let Frame {
         palette: p,
         status,
@@ -961,9 +992,11 @@ fn draw_status(target: &mut Target, formats: &Formats, frame: &Frame) -> Result<
             tile(
                 target,
                 frame,
+                selection,
                 left + 2.0 * frame.layout_scale,
                 right - 2.0 * frame.layout_scale,
-                &p.row_selected,
+                false,
+                true,
             );
         }
         match part {

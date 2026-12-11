@@ -3,12 +3,12 @@
 #[path = "window_previews/layout.rs"]
 mod layout;
 
-use super::{State, StateCell, TIP_MS, WINDOWS_HIDE_MS, WINDOWS_HIDE_TIMER, WINDOWS_TIMER, logic, render};
+use super::{Opening, State, StateCell, TIP_MS, WINDOWS_HIDE_MS, WINDOWS_HIDE_TIMER, WINDOWS_TIMER, logic, render};
 use crate::commands::open_windows::{self, Window};
 use crate::theme::Palette;
 use layout::{contain, pixels};
 use std::mem::size_of;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::{Dwm::*, Gdi::*};
 use windows::Win32::UI::Accessibility::*;
@@ -21,7 +21,6 @@ pub(super) use layout::Layout;
 
 const PREWARM_LEAD_MS: u32 = 200;
 const PREWARM_GRACE_MS: u32 = 100;
-const PREWARM_RETRY_MS: u32 = 16;
 
 #[derive(Debug, PartialEq, Eq)]
 enum HoverChange {
@@ -37,26 +36,6 @@ fn hover_change(current: Option<usize>, next: Option<usize>, shown: bool, live: 
         None => HoverChange::Hide,
         Some(slot) if current.is_some() && shown && live => HoverChange::Retarget(slot),
         Some(slot) => HoverChange::Open(slot, if shown { 0 } else { TIP_MS }),
-    }
-}
-
-struct Opening {
-    show_at: Instant,
-}
-
-impl Opening {
-    fn new(now: Instant, delay: u32) -> Self {
-        Self {
-            show_at: now + Duration::from_millis(u64::from(delay)),
-        }
-    }
-
-    fn timer_delay(&self, now: Instant, ready: bool) -> Option<u32> {
-        if now < self.show_at {
-            return Some(self.show_at.duration_since(now).as_millis().max(1) as u32);
-        }
-        let deadline = self.show_at + Duration::from_millis(u64::from(PREWARM_GRACE_MS));
-        (!ready && now < deadline).then_some(PREWARM_RETRY_MS)
     }
 }
 
@@ -262,7 +241,7 @@ impl State {
                 self.hide_windows();
                 self.hide_tip();
                 self.window_previews.slot = Some(slot);
-                self.window_previews.opening = Some(Opening::new(Instant::now(), delay));
+                self.window_previews.opening = Some(Opening::new(Instant::now(), delay, PREWARM_GRACE_MS));
                 let lead = if live { PREWARM_LEAD_MS } else { 0 };
                 self.arm_windows(delay.saturating_sub(lead));
             }
@@ -623,13 +602,15 @@ mod tests {
     #[test]
     fn preview_opening_honors_hover_delay_and_bounds_glass_wait() {
         let opened = Instant::now();
-        let opening = Opening::new(opened, TIP_MS);
+        use std::time::Duration;
+
+        let opening = Opening::new(opened, TIP_MS, PREWARM_GRACE_MS);
         assert_eq!(opening.timer_delay(opened, false), Some(TIP_MS));
         let prepare = opened + Duration::from_millis(u64::from(TIP_MS - PREWARM_LEAD_MS));
         assert_eq!(opening.timer_delay(prepare, false), Some(PREWARM_LEAD_MS));
         let due = opened + Duration::from_millis(u64::from(TIP_MS));
         assert_eq!(opening.timer_delay(due, true), None);
-        assert_eq!(opening.timer_delay(due, false), Some(PREWARM_RETRY_MS));
+        assert_eq!(opening.timer_delay(due, false), Some(16));
         let fallback = due + Duration::from_millis(u64::from(PREWARM_GRACE_MS));
         assert_eq!(opening.timer_delay(fallback, false), None);
     }

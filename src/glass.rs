@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, KillTimer, SIZE_MINIMIZED, SetTimer, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
 };
+use windows_numerics::{Matrix3x2, Vector2};
 
 const REPAINT_TIMER: usize = 0xD6A4;
 const RETRY_MS: u32 = 2000;
@@ -162,6 +163,7 @@ unsafe extern "system" fn retry_paint(window: HWND, _: u32, timer: usize, _: u32
 pub struct Cache {
     bitmap: Option<(Arc<desktop::Image>, ID2D1Bitmap)>,
     retry_at: Option<Instant>,
+    selection: Option<Selection>,
 }
 
 impl Cache {
@@ -176,6 +178,7 @@ impl Cache {
         let Some(style) = style else {
             self.bitmap = None;
             self.retry_at = None;
+            self.selection = None;
             return false;
         };
         if self.retry_at.is_some_and(|at| Instant::now() < at) {
@@ -220,6 +223,23 @@ impl Cache {
             .and_then(|style| request_for(window, rt, style, radius, tint, anchor))
             .and_then(|request| desktop::prepared(window, request));
         image.is_some_and(|image| self.draw_image(rt, image))
+    }
+
+    /// Use the same bitmap that was just painted behind the controls.
+    pub fn selection(&mut self, rt: &ID2D1HwndRenderTarget, painted: bool) -> Option<Selection> {
+        if !painted {
+            return None;
+        }
+        let (_, bitmap) = self.bitmap.as_ref()?;
+        if self.selection.is_none() {
+            self.selection = Selection::new(rt, bitmap);
+        }
+        let selection = self.selection.as_mut()?;
+        unsafe {
+            selection.texture.SetBitmap(bitmap);
+            selection.bitmap_size = bitmap.GetSize();
+        }
+        Some(selection.clone())
     }
 
     fn draw_image(&mut self, rt: &ID2D1HwndRenderTarget, image: Arc<desktop::Image>) -> bool {
@@ -286,6 +306,86 @@ impl Cache {
     }
 }
 
+/// Target-local brushes shared by the dock and search while they draw into the same HWND.
+#[derive(Clone)]
+pub struct Selection {
+    texture: ID2D1BitmapBrush,
+    bitmap_size: D2D_SIZE_F,
+    sheen: ID2D1LinearGradientBrush,
+}
+
+impl Selection {
+    fn new(rt: &ID2D1HwndRenderTarget, bitmap: &ID2D1Bitmap) -> Option<Self> {
+        let stop = |position, r, g, b, a| D2D1_GRADIENT_STOP {
+            position,
+            color: D2D1_COLOR_F { r, g, b, a },
+        };
+        unsafe {
+            let texture = rt.CreateBitmapBrush(bitmap, None, None).ok()?;
+            let stops = rt
+                .CreateGradientStopCollection(
+                    &[
+                        stop(0.0, 0.96, 0.99, 1.0, 0.62),
+                        stop(0.56, 0.40, 0.52, 0.68, 0.15),
+                        stop(1.0, 0.87, 0.82, 0.98, 0.33),
+                    ],
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+                .ok()?;
+            let sheen = rt
+                .CreateLinearGradientBrush(&D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default(), None, &stops)
+                .ok()?;
+            Some(Self {
+                texture,
+                bitmap_size: bitmap.GetSize(),
+                sheen,
+            })
+        }
+    }
+
+    pub fn paint(&self, rt: &ID2D1HwndRenderTarget, shape: &D2D1_ROUNDED_RECT) {
+        unsafe {
+            let area = shape.rect;
+            let mut transform = Matrix3x2::identity();
+            rt.GetTransform(&mut transform);
+            self.texture.SetTransform(&selection_transform(
+                rt.GetSize(),
+                self.bitmap_size,
+                area,
+                [transform.M31, transform.M32],
+            ));
+            rt.FillRoundedRectangle(shape, &self.texture);
+
+            self.sheen.SetStartPoint(Vector2 { X: 0.0, Y: area.top });
+            self.sheen.SetEndPoint(Vector2 { X: 0.0, Y: area.bottom });
+            self.sheen.SetOpacity(0.29);
+            rt.FillRoundedRectangle(shape, &self.sheen);
+            self.sheen.SetOpacity(0.94);
+            rt.DrawRoundedRectangle(shape, &self.sheen, 1.0, None);
+        }
+    }
+}
+
+fn selection_transform(
+    panel: D2D_SIZE_F,
+    bitmap: D2D_SIZE_F,
+    area: D2D_RECT_F,
+    [offset_x, offset_y]: [f32; 2],
+) -> Matrix3x2 {
+    const ZOOM: f32 = 1.10;
+    let x = (area.left + area.right) * 0.5;
+    let y = (area.top + area.bottom) * 0.5;
+    // The parent bitmap covers the entire HWND; morph content is drawn after translation.
+    Matrix3x2 {
+        M11: panel.width / bitmap.width * ZOOM,
+        M22: panel.height / bitmap.height * ZOOM,
+        M31: x - ZOOM * (x + offset_x),
+        M32: y - ZOOM * (y + offset_y),
+        ..Default::default()
+    }
+}
+
 fn request_for(
     window: HWND,
     rt: &ID2D1HwndRenderTarget,
@@ -347,7 +447,31 @@ fn request_at(
 
 #[cfg(test)]
 mod tests {
-    use super::tint_opacity;
+    use super::*;
+
+    #[test]
+    fn selection_samples_the_panel_under_its_center_at_scaled_dpi_during_morph() {
+        let panel = D2D_SIZE_F {
+            width: 400.0,
+            height: 200.0,
+        };
+        let bitmap = D2D_SIZE_F {
+            width: 600.0,
+            height: 300.0,
+        };
+        let area = D2D_RECT_F {
+            left: 20.0,
+            top: 10.0,
+            right: 100.0,
+            bottom: 50.0,
+        };
+        let transform = selection_transform(panel, bitmap, area, [110.0, 100.0]);
+
+        assert!((255.0 * transform.M11 + transform.M31 - 60.0).abs() < 0.001);
+        assert!((195.0 * transform.M22 + transform.M32 - 30.0).abs() < 0.001);
+        assert!((transform.M11 - 1.10 / 1.50).abs() < 0.001);
+        assert!((transform.M22 - 1.10 / 1.50).abs() < 0.001);
+    }
 
     #[test]
     fn glass_tint_allows_the_desktop_through_at_every_setting() {

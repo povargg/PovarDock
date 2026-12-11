@@ -2244,7 +2244,7 @@ impl Launcher {
             content_size,
             radius: self.corner_radius(opacity),
         };
-        if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt| {
+        if let Err(e) = self.renderer.draw(self.hwnd, &frame, |rt, selection| {
             if crate::morph::fades(opacity).0 > 0.0
                 && let Some(dock) = &mut self.dock
             {
@@ -2261,7 +2261,7 @@ impl Launcher {
                 unsafe {
                     rt.SetTransform(&windows_numerics::Matrix3x2::translation(x, y));
                 }
-                let result = dock.draw_on(rt);
+                let result = dock.draw_on(rt, selection);
                 unsafe {
                     rt.SetTransform(&windows_numerics::Matrix3x2::identity());
                 }

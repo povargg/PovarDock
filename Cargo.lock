@@ -7924,7 +7924,7 @@ dependencies = [
 
 [[package]]
 name = "wisp"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "nucleo-matcher",
  "serde",
@@ -7943,7 +7943,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-settings"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "gpui-kit",
  "regex",

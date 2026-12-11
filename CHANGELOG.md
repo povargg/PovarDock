@@ -2,6 +2,12 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
+## 0.10.7 - 2026-12-11
+
+- Prepare Live Liquid Glass before showing tray tooltips, the hidden-icons panel, and the virtual desktop indicator.
+- Render dock and Search highlights as rounded lenses that reuse the panel's live backdrop.
+- Draw dock text and controls with clean edges in dark Live Liquid Glass.
+
 ## 0.10.6 - 2026-12-10
 
 - Close hover previews as soon as Search opens and keep the glass surface ready when moving between app icons.
