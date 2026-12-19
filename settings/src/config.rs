@@ -39,6 +39,7 @@ pub struct Config {
     pub file_search_exclude: Vec<String>,
     pub file_search_everything: bool,
     pub position: String,
+    pub windows_taskbar_only: bool,
     pub dock: bool,
     pub dock_autohide: bool,
     pub dock_search_button: bool,
@@ -160,6 +161,7 @@ impl Config {
             file_search_exclude,
             file_search_everything: boolean("file_search_everything")?,
             position,
+            windows_taskbar_only: boolean("windows_taskbar_only")?,
             dock: boolean("dock")?,
             dock_autohide: boolean("dock_autohide")?,
             dock_search_button: boolean("dock_search_button")?,
@@ -337,10 +339,10 @@ fn validate_edit(key: &str, value: &Value) -> Result<(), String> {
         "hotkey" => {
             crate::hotkey::parse(value.as_str().ok_or("Shortcut must be text.")?)?;
         }
-        "win_key" | "check_for_updates" | "glass_live" if !value.is_bool() => {
+        "win_key" | "check_for_updates" | "glass_live" | "windows_taskbar_only" if !value.is_bool() => {
             return Err(format!("{key} must be true or false."));
         }
-        "win_key" | "check_for_updates" | "glass_live" => {}
+        "win_key" | "check_for_updates" | "glass_live" | "windows_taskbar_only" => {}
         "search_url" => validate_url(value.as_str().ok_or("Search URL must be text.")?)?,
         "file_result_position" => choice(
             value.as_str().ok_or("File result position must be text.")?,
@@ -483,6 +485,7 @@ mod tests {
         assert!(config.show_recent && config.file_search);
         assert_eq!(config.file_search_exclude.len(), 14);
         assert_eq!(config.position, "bottom");
+        assert!(!config.windows_taskbar_only);
         assert!(config.dock && config.dock_autohide && config.hide_taskbar);
         assert!(config.dock_search_button);
         assert_eq!(config.dock_icon_size, 32);
@@ -494,6 +497,19 @@ mod tests {
         assert_eq!(config.window_list, "always");
         assert_eq!(old.window_list, "always");
         assert_eq!(Config::from_document(&DEFAULT_CONFIG.parse().unwrap()).unwrap(), config);
+    }
+
+    #[test]
+    fn saves_windows_taskbar_mode_as_a_single_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("config.toml"));
+        let original = store.load().unwrap();
+        let mut enabled = original.clone();
+        enabled.windows_taskbar_only = true;
+        store.set("windows_taskbar_only", true.into()).unwrap();
+        assert_eq!(store.load().unwrap(), enabled);
+        store.set("windows_taskbar_only", false.into()).unwrap();
+        assert_eq!(store.load().unwrap(), original);
     }
 
     #[test]

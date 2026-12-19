@@ -59,8 +59,8 @@ const SURFACE_TIMER: usize = 2;
 const SURFACE_REFRESH_MS: u32 = 1000;
 /// Checks whether the user is done with a taskbar shown from the dock.
 const PEEK_TIMER: usize = 3;
-/// Tries again to hide the taskbar after a failure. At sign-in Explorer may
-/// not have finished creating it.
+/// Retries a taskbar change after a failure. At sign-in Explorer may still
+/// be creating the taskbar.
 const TASKBAR_TIMER: usize = 4;
 const TASKBAR_RETRY_MS: u32 = 2000;
 const TASKBAR_ATTEMPTS: u32 = 5;
@@ -450,7 +450,7 @@ struct Launcher {
     /// them would undo changes the launcher already shows.
     commands_sent: u64,
 
-    /// Hides the Windows taskbar while `hide_taskbar` is on.
+    /// Hides and restores the Windows taskbar.
     taskbar: Option<TaskbarWorker>,
     /// Failed attempts to hide or restore the taskbar since the config changed.
     taskbar_failures: u32,
@@ -509,7 +509,6 @@ impl Launcher {
     fn start(&mut self) {
         self.sync_shell();
         self.apply_theme();
-        self.set_collapsed_style(true);
         if self.unified() {
             self.paint();
         }
@@ -751,12 +750,28 @@ impl Launcher {
     /// Hides or restores the Windows taskbar and creates or removes the dock
     /// to match the config.
     fn sync_shell(&mut self) {
-        self.sync_taskbar();
-        if self.dock.as_ref().is_some_and(|d| d.shared() != self.bottom()) {
+        let show_dock = self.config.dock_enabled();
+        if let Some(dock) = &self.dock
+            && (!show_dock || dock.shared() != self.bottom())
+        {
+            let shared = dock.shared();
             self.dock = None;
+            if shared {
+                self.morph = None;
+                self.morphed = false;
+                self.outline = None;
+                if self.visible {
+                    self.place_on_active_monitor();
+                } else {
+                    // Dropping the dock leaves the shared launcher window alive.
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                }
+            }
         }
-        if !self.config.dock {
-            self.dock = None;
+        self.sync_taskbar();
+        if !show_dock {
             dock::desktop_popup::watch(false);
             return;
         }
@@ -766,7 +781,12 @@ impl Launcher {
             } else {
                 Dock::new(self.hwnd)
             } {
-                Ok(dock) => self.dock = Some(dock),
+                Ok(dock) => {
+                    self.dock = Some(dock);
+                    if !self.visible {
+                        self.set_collapsed_style(true);
+                    }
+                }
                 Err(e) => {
                     dock::desktop_popup::watch(false);
                     tray::notify(self.hwnd, "Could not show the dock", &e.message(), true);
@@ -777,15 +797,21 @@ impl Launcher {
         if let Some(dock) = &mut self.dock {
             dock.set_apps(&self.apps, &self.icons);
             dock.configure(&dock::DockConfig::from(&self.config));
-            // Notification icons need a home while the taskbar is hidden.
-            dock.set_tray(self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active));
-            if self.visible { dock.hide() } else { dock.show() }
+            if !self.visible {
+                dock.show();
+            } else if !dock.shared() {
+                dock.hide();
+            }
         }
+        self.sync_tray();
         dock::desktop_popup::watch(!capture::active());
     }
 
     /// Shows the Windows taskbar for a moment, from the dock's chevron menu.
     fn peek_taskbar(&mut self) {
+        if !self.config.taskbar_hiding_enabled() {
+            return;
+        }
         let Some(hider) = &self.taskbar else { return };
         hider.peek();
         if !hider.is_peeking() {
@@ -827,14 +853,8 @@ impl Launcher {
     /// Only the taskbar and the dock's notification area change here, so a
     /// retry cannot touch the launcher or the dock's visibility.
     fn sync_taskbar(&mut self) {
-        let result = match &self.taskbar {
-            Some(hider) if self.config.hide_taskbar => {
-                hider.reapply();
-                Ok(())
-            }
-            _ => TaskbarWorker::configure(&mut self.taskbar, self.hwnd, self.config.hide_taskbar),
-        };
-        if let Err(e) = result {
+        let enabled = self.config.taskbar_hiding_enabled();
+        if let Err(e) = TaskbarWorker::configure(&mut self.taskbar, self.hwnd, enabled) {
             self.taskbar_failed(&e);
         }
         self.sync_tray();
@@ -842,7 +862,8 @@ impl Launcher {
 
     /// Notification icons need a home in the dock while the taskbar is hidden.
     fn sync_tray(&mut self) {
-        let active = self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active);
+        let active =
+            self.config.taskbar_hiding_enabled() && self.taskbar.as_ref().is_some_and(TaskbarWorker::is_active);
         if let Some(dock) = &mut self.dock {
             dock.set_tray(active);
         }
@@ -852,15 +873,19 @@ impl Launcher {
     fn drain_taskbar_results(&mut self) {
         let Some(hider) = &self.taskbar else { return };
         let active = hider.is_active();
+        let hide_taskbar = self.config.taskbar_hiding_enabled();
         let mut shown = false;
         for outcome in hider.drain() {
             match outcome {
                 Outcome::Applied { message, result } => match result {
                     // A later failure gets its retries again, but only once the
                     // taskbar is really hidden: a failed restore also lands here.
-                    Ok(changed) if message.is_none() || changed && self.config.hide_taskbar && active => {
+                    Ok(changed) if message.is_none() || changed && hide_taskbar && active => {
                         self.taskbar_failures = 0;
                         shown |= message == Some(taskbar::WM_TASKBAR_SHOW);
+                        if !hide_taskbar && self.visible {
+                            self.place_on_active_monitor();
+                        }
                     }
                     Ok(_) => {}
                     Err(failure) => self.taskbar_failed(&(&failure).into()),
@@ -869,7 +894,7 @@ impl Launcher {
                 // Auto-hide keeps a shown taskbar collapsed until it has the focus.
                 // Only this thread, which took the click, may give it the focus.
                 Outcome::Peeked(Ok(())) => unsafe {
-                    if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                    if hide_taskbar && let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) {
                         let _ = SetForegroundWindow(bar);
                     }
                 },
@@ -906,7 +931,9 @@ impl Launcher {
 
     /// Hides the taskbar again after Explorer or Windows shows it.
     fn on_taskbar_message(&mut self, msg: u32) {
-        if let Some(hider) = &self.taskbar {
+        if self.config.taskbar_hiding_enabled()
+            && let Some(hider) = &self.taskbar
+        {
             // `drain_taskbar_results` follows up once the hider is done.
             hider.on_message(msg);
         }
@@ -3305,7 +3332,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(Launcher::peek_taskbar);
         }
         taskbar::WM_TASKBAR_RESULT => {
-            with_launcher(Launcher::drain_taskbar_results);
+            with_launcher_or_requeue(hwnd, msg, wparam, lparam, Launcher::drain_taskbar_results);
         }
         WM_TIMER if wparam.0 == PEEK_TIMER => {
             with_launcher(Launcher::peek_tick);

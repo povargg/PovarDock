@@ -25,8 +25,6 @@ const WM_JOB: u32 = WM_APP + 1;
 enum Job {
     /// Hide the taskbar, or restore it.
     Configure(bool),
-    /// Hide it again after Windows or the user showed it.
-    Reapply,
     /// A shell broadcast or hook message the hider reacts to.
     Message(u32),
     Peek,
@@ -103,23 +101,15 @@ impl TaskbarWorker {
         }
     }
 
-    /// Starts hiding the taskbar, or restores it and lets the thread end.
+    /// Changes taskbar visibility on the same thread, even across toggles.
     pub fn configure(slot: &mut Option<Self>, owner: HWND, enabled: bool) -> Result<()> {
-        if enabled {
-            if slot.is_none() {
-                let worker = Self::spawn(owner)?;
-                worker.send(Job::Configure(true));
-                *slot = Some(worker);
-            }
-        } else if let Some(worker) = slot.take() {
-            // The thread restores the taskbar, then ends once this is dropped.
-            worker.send(Job::Configure(false));
+        if enabled && slot.is_none() {
+            *slot = Some(Self::spawn(owner)?);
+        }
+        if let Some(worker) = slot {
+            worker.send(Job::Configure(enabled));
         }
         Ok(())
-    }
-
-    pub fn reapply(&self) {
-        self.send(Job::Reapply);
     }
 
     pub fn on_message(&self, msg: u32) {
@@ -231,14 +221,11 @@ fn run(owner: HWND, inbox: Receiver<Job>, outcomes: Sender<Outcome>, started: Se
 
 fn handle(job: Job, hider: &mut Option<TaskbarHider>, owner: HWND, report: &impl Fn(Outcome), peeking: &AtomicBool) {
     match job {
-        Job::Configure(enabled) => report(Outcome::Applied {
-            message: None,
-            result: TaskbarHider::configure(hider, owner, enabled)
-                .map(|()| true)
-                .map_err(Failure::from),
-        }),
-        Job::Reapply => {
-            let result = hider.as_mut().map_or(Ok(()), TaskbarHider::reapply);
+        Job::Configure(enabled) => {
+            let result = TaskbarHider::configure(hider, owner, enabled);
+            if !enabled {
+                peeking.store(false, Ordering::Release);
+            }
             report(Outcome::Applied {
                 message: None,
                 result: result.map(|()| true).map_err(Failure::from),

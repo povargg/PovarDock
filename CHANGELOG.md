@@ -2,6 +2,12 @@
 
 User-facing changes in each release. Each release on GitHub lists these notes and its pull requests.
 
+## Unreleased
+
+### New
+
+- Use the Windows taskbar without the dock and keep your virtual desktop shortcuts.
+
 ## 0.10.7 - 2026-12-11
 
 - Prepare Live Liquid Glass before showing tray tooltips, the hidden-icons panel, and the virtual desktop indicator.

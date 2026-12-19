@@ -76,6 +76,7 @@ pub enum WindowListMode {
 #[derive(Debug, Deserialize)]
 pub struct Config {
     pub check_for_updates: bool,
+    pub windows_taskbar_only: bool,
     pub hide_taskbar: bool,
     pub dock: bool,
     pub dock_autohide: bool,
@@ -116,6 +117,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn dock_enabled(&self) -> bool {
+        self.dock && !self.windows_taskbar_only
+    }
+
+    pub fn taskbar_hiding_enabled(&self) -> bool {
+        self.hide_taskbar && !self.windows_taskbar_only
+    }
+
     /// The dock's color, or `None` for the theme's colors.
     pub fn dock_tint(&self) -> Option<crate::theme::Tint> {
         crate::theme::Tint::parse(&self.dock_color)
@@ -357,12 +366,12 @@ mod tests {
         // A Wisp 0.3 config has none of the dock's keys and keeps the taskbar.
         let config = Config::parse("hotkey = \"Ctrl+Space\"").unwrap();
         assert_eq!((config.hotkey.as_str(), config.max_results), ("Ctrl+Space", 8));
-        assert!(!config.dock && !config.hide_taskbar);
+        assert!(!config.dock_enabled() && !config.taskbar_hiding_enabled());
         assert!(!config.win_key);
         assert_eq!(config.position, Position::Center);
         // A new config has them all.
         let default = Config::default();
-        assert!(default.dock && default.hide_taskbar);
+        assert!(default.dock_enabled() && default.taskbar_hiding_enabled());
         assert_eq!(default.dock_icon_size, 32);
         assert_eq!(config.dock_corner_radius, 8);
         assert_eq!(default.dock_corner_radius, 8);
@@ -370,6 +379,23 @@ mod tests {
         assert_eq!(config.dock_color, "");
         assert_eq!(default.position, Position::Bottom);
         assert!(Config::parse("dock = \"yes\"").is_err());
+    }
+
+    #[test]
+    fn windows_taskbar_mode_overrides_dock_settings_without_changing_shortcuts() {
+        for dock in [false, true] {
+            for hide_taskbar in [false, true] {
+                let mut config = Config::parse(&format!(
+                    "windows_taskbar_only = true\ndock = {dock}\nhide_taskbar = {hide_taskbar}\ndesktop_shortcut = 'Win'"
+                ))
+                .unwrap();
+                assert!(!config.dock_enabled() && !config.taskbar_hiding_enabled());
+                assert_eq!(config.desktop_shortcut, "Win");
+                config.windows_taskbar_only = false;
+                assert_eq!(config.dock_enabled(), dock);
+                assert_eq!(config.taskbar_hiding_enabled(), hide_taskbar);
+            }
+        }
     }
 
     #[test]

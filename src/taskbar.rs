@@ -637,19 +637,17 @@ impl TaskbarHider {
 
     /// Reconcile the runtime config; restoration failures keep recovery armed.
     pub fn configure(slot: &mut Option<Self>, hwnd: HWND, enabled: bool) -> Result<()> {
-        if enabled {
-            if slot.is_none() {
-                // Keep the controller when this first hide fails, as later
-                // ones do. While Explorer is still switching the taskbar to
-                // auto-hide, it shows a hidden taskbar right away again, most
-                // often a second screen's. The show hook and the retry hide
-                // it once Explorer is done, without restoring the taskbar and
-                // starting a new watchdog in between.
-                slot.insert(Self::start(hwnd)?).reapply()?;
+        if let Some(hider) = slot {
+            if enabled && hider.is_active() {
+                return hider.reapply();
             }
-        } else if let Some(hider) = slot {
             hider.restore()?;
             *slot = None;
+        }
+        if enabled {
+            // Keep the controller if the first hide fails, so a retry uses
+            // the original snapshot while Explorer settles.
+            slot.insert(Self::start(hwnd)?).reapply()?;
         }
         Ok(())
     }

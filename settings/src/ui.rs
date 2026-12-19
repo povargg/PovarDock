@@ -1216,6 +1216,8 @@ impl Settings {
     }
 
     fn general(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let windows_taskbar_only = self.config.windows_taskbar_only;
+        let dock_enabled = self.config.dock && !windows_taskbar_only;
         v_flex()
             .gap_2()
             .child(label("Launcher", p))
@@ -1243,10 +1245,23 @@ impl Settings {
             .child(
                 group(p)
                     .child(row(
+                        "Use the Windows taskbar only",
+                        "Turns off the dock. Your virtual desktop shortcuts still work.",
+                        Switch::new("windows-taskbar-only")
+                            .checked(windows_taskbar_only)
+                            .accessibility_label("Use the Windows taskbar only")
+                            .on_change(cx.listener(|this, enabled: &bool, window, cx| {
+                                this.save("windows_taskbar_only", (*enabled).into(), window, cx);
+                            })),
+                        p,
+                    ))
+                    .child(divider(p))
+                    .child(row(
                         "Show the dock",
                         "",
                         Switch::new("dock")
-                            .checked(self.config.dock)
+                            .checked(dock_enabled)
+                            .disabled(windows_taskbar_only)
                             .accessibility_label("Show the dock")
                             .on_change(cx.listener(|this, enabled: &bool, window, cx| {
                                 this.save("dock", (*enabled).into(), window, cx);
@@ -1259,7 +1274,7 @@ impl Settings {
                         "Float the dock above maximized windows.",
                         Switch::new("dock-visible")
                             .checked(!self.config.dock_autohide)
-                            .disabled(!self.config.dock)
+                            .disabled(!dock_enabled)
                             .accessibility_label("Keep the dock visible")
                             .on_change(cx.listener(|this, enabled: &bool, window, cx| {
                                 this.save("dock_autohide", (!*enabled).into(), window, cx);
@@ -1278,7 +1293,7 @@ impl Settings {
                             "Uses the main screen while the dock stays visible."
                         },
                         Select::new(&self.dock_screen)
-                            .disabled(!self.config.dock)
+                            .disabled(!dock_enabled)
                             .accessibility_label("Screen")
                             .w(px(190.)),
                         p,
@@ -1289,7 +1304,7 @@ impl Settings {
                         "",
                         Switch::new("dock-search-button")
                             .checked(self.config.dock_search_button)
-                            .disabled(!self.config.dock)
+                            .disabled(!dock_enabled)
                             .accessibility_label("Search button")
                             .on_change(cx.listener(|this, enabled: &bool, window, cx| {
                                 this.save("dock_search_button", (*enabled).into(), window, cx);
@@ -1334,7 +1349,8 @@ impl Settings {
                         "Hide the taskbar",
                         "The taskbar comes back when PovarDock quits.",
                         Switch::new("hide-taskbar")
-                            .checked(self.config.hide_taskbar)
+                            .checked(self.config.hide_taskbar && !windows_taskbar_only)
+                            .disabled(windows_taskbar_only)
                             .accessibility_label("Hide the taskbar")
                             .on_change(cx.listener(|this, enabled: &bool, window, cx| {
                                 this.save("hide_taskbar", (*enabled).into(), window, cx);
