@@ -2,16 +2,21 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [release/v0.11.0]
 
 permissions:
   contents: write
+
+env:
+  POVARDOCK_RELEASE_TAG: v0.11.0
 
 jobs:
   release:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 6e7cb4c7695e6f50e89be355ee3771e64f627d64
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Locate the Windows SDK shader compiler
@@ -26,7 +31,7 @@ jobs:
       - name: Check the release tag
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:POVARDOCK_RELEASE_TAG
           if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "Invalid stable release tag $tag" }
           $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -42,14 +47,24 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:POVARDOCK_RELEASE_TAG
           gh release view $tag --json isDraft 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
-            Write-Output "Release $tag already exists."
-            exit 0
+            throw "Release $tag already exists."
           }
 
-          gh release create $tag ./dist/povardock-x64.exe ./dist/windock-x64.exe ./dist/SHA256SUMS.txt --verify-tag --draft --title "PovarDock $tag" --generate-notes
+          $target = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release edit $tag --draft=false
+          $existingTag = git ls-remote --tags origin "refs/tags/$tag^{}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!$existingTag) {
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' tag -a $tag -m "PovarDock $tag" $target
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git push origin "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } elseif (($existingTag -split '\s+')[0] -ne $target) {
+            throw "Release tag $tag points to a different commit."
+          }
+
+          gh release create $tag ./dist/povardock-x64.exe ./dist/windock-x64.exe ./dist/SHA256SUMS.txt --verify-tag --title "PovarDock $tag" --latest --generate-notes --notes "Use the Windows taskbar only under Settings > General > Dock to hide the dock and keep your virtual desktop shortcuts."
           exit $LASTEXITCODE
