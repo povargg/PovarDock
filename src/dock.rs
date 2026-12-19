@@ -2864,7 +2864,8 @@ impl State {
                 self.tip_renderer
                     .draw_tip(hwnd, self.dpi, &self.palette, &self.tip_text, prepared)
             }
-        } else if let Some(menu) = self.power_menu.as_ref().filter(|_| hwnd == self.power_popup) {
+        } else if hwnd == self.power_popup {
+            let Some(menu) = &self.power_menu else { return false };
             self.power_renderer
                 .draw_power(hwnd, self.dpi, &self.palette, menu, prepared)
         } else {

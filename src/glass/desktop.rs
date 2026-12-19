@@ -89,7 +89,8 @@ struct Panel {
 impl Panel {
     fn prepared(&self, request: Request) -> Option<&Arc<Image>> {
         let (revision, image) = self.image.as_ref()?;
-        (*revision == self.revision && self.request.same_scene(request)).then_some(image)
+        (*revision == self.revision && image.pixels == request.lens.pixels && self.request.same_scene(request))
+            .then_some(image)
     }
 }
 
@@ -1036,6 +1037,7 @@ mod tests {
         let window = 3;
         let ticket = enable(&mut panels, window, request);
         assert!(panels.publish(ticket, Some(image())));
+        assert!(panels.by_window[&window].prepared(request).is_some());
         let mut moved = request;
         moved.rect.left -= 8;
         let replacement = panels.request(window, moved);
