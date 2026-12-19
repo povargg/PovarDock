@@ -4,9 +4,11 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-19
+
 ### New
 
-- Use the Windows taskbar without the dock and keep your virtual desktop shortcuts.
+- Turn on **Use the Windows taskbar only** in Settings → General → Dock to bring back the Windows taskbar and keep your virtual desktop shortcuts.
 
 ## 0.10.7 - 2026-12-11
 
