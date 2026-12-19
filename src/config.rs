@@ -125,6 +125,10 @@ impl Config {
         self.hide_taskbar && !self.windows_taskbar_only
     }
 
+    pub fn win_key_enabled(&self) -> bool {
+        self.win_key && !self.windows_taskbar_only
+    }
+
     /// The dock's color, or `None` for the theme's colors.
     pub fn dock_tint(&self) -> Option<crate::theme::Tint> {
         crate::theme::Tint::parse(&self.dock_color)
@@ -386,14 +390,16 @@ mod tests {
         for dock in [false, true] {
             for hide_taskbar in [false, true] {
                 let mut config = Config::parse(&format!(
-                    "windows_taskbar_only = true\ndock = {dock}\nhide_taskbar = {hide_taskbar}\ndesktop_shortcut = 'Win'"
+                    "windows_taskbar_only = true\ndock = {dock}\nhide_taskbar = {hide_taskbar}\nwin_key = true\ndesktop_shortcut = 'Win'"
                 ))
                 .unwrap();
                 assert!(!config.dock_enabled() && !config.taskbar_hiding_enabled());
+                assert!(!config.win_key_enabled());
                 assert_eq!(config.desktop_shortcut, "Win");
                 config.windows_taskbar_only = false;
                 assert_eq!(config.dock_enabled(), dock);
                 assert_eq!(config.taskbar_hiding_enabled(), hide_taskbar);
+                assert!(config.win_key_enabled());
             }
         }
     }

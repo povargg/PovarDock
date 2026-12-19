@@ -62,7 +62,8 @@ file_search_exclude = ["node_modules", "AppData", "site-packages", "__pycache__"
 # Check daily for new stable releases, except on metered connections.
 check_for_updates = true
 
-# Keep the Windows taskbar and turn off the dock. Desktop shortcuts still work.
+# Keep the Windows taskbar and turn off the dock and Search shortcut.
+# Desktop shortcuts still work.
 windows_taskbar_only = false
 
 # Hide the Windows taskbar while PovarDock runs. The taskbar comes back when

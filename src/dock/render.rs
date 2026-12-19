@@ -325,11 +325,12 @@ impl Renderer {
         dpi: u32,
         palette: &Palette,
         menu: &super::power_menu::Menu,
+        prepared: bool,
     ) -> Result<()> {
         use super::power_menu::{Item, PAD, ROW, WIDTH};
 
         self.paint(hwnd, dpi, palette, |target, formats| {
-            background(target, palette, BACKGROUND_RADIUS, None);
+            popup_background(target, palette, prepared);
             for (index, item) in menu.items().into_iter().enumerate() {
                 let top = PAD + index as f32 * ROW;
                 let bottom = top + ROW;

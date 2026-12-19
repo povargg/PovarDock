@@ -523,9 +523,10 @@ impl Launcher {
         if capture::active() {
             return;
         }
+        let win_tap = self.config.win_key_enabled();
         let desktop_modifiers = wisp_settings::desktop_modifiers(&self.config.desktop_shortcut);
         let wants_win = desktop_modifiers.as_ref().is_ok_and(|mask| *mask & MOD_WIN.0 != 0);
-        if (self.config.win_key || wants_win) && self.win_key_hook.is_none() {
+        if (win_tap || wants_win) && self.win_key_hook.is_none() {
             match crate::win_key::Hook::install(self.hwnd) {
                 Ok(hook) => self.win_key_hook = Some(hook),
                 Err(error) => tray::notify(
@@ -563,10 +564,10 @@ impl Launcher {
         }
 
         let win_desktops = self.desktop_shortcuts.win_modifiers();
-        if !self.config.win_key && win_desktops == 0 {
+        if !win_tap && win_desktops == 0 {
             self.win_key_hook = None;
         } else if let Some(hook) = &self.win_key_hook {
-            hook.configure(self.config.win_key, win_desktops);
+            hook.configure(win_tap, win_desktops);
         }
     }
 
@@ -634,7 +635,7 @@ impl Launcher {
     }
 
     fn tooltip(&self) -> String {
-        if self.config.win_key && self.win_key_hook.is_some() {
+        if self.config.win_key_enabled() && self.win_key_hook.is_some() {
             return format!("{} (Win)", crate::channel::NAME);
         }
         match &self.registered_hotkey {
@@ -648,7 +649,7 @@ impl Launcher {
     fn register_hotkey(&mut self, report_errors: bool) {
         // The Win key replaces the shortcut, which stays saved for when it's off.
         // If the Win key can't be watched, keep the shortcut so Wisp stays reachable.
-        if self.config.win_key && self.win_key_hook.is_some() {
+        if self.config.windows_taskbar_only || self.config.win_key_enabled() && self.win_key_hook.is_some() {
             if self.registered_hotkey.take().is_some() {
                 unsafe {
                     let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_ID);
@@ -733,11 +734,15 @@ impl Launcher {
         if self.pending_show.is_some() {
             self.hide();
         }
+        if self.config.windows_taskbar_only && config.win_key_enabled() {
+            // Start the restored tap binding with a fresh hook and key state.
+            self.win_key_hook = None;
+        }
         self.config = config;
         self.taskbar_failures = 0;
+        self.sync_shortcuts();
         self.sync_shell();
         self.apply_theme();
-        self.sync_shortcuts();
         // Search files again with the new settings.
         if file_search_changed {
             self.file_query = None;
@@ -3048,8 +3053,14 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) ->
             with_launcher(Launcher::advance_desktop_jump);
         }
         WM_HOTKEY => {
-            util::perf::input("hotkey_to_content");
-            with_launcher(Launcher::toggle);
+            with_launcher(|l| {
+                if !l.config.windows_taskbar_only
+                    && (wparam.0 == HOTKEY_ID as usize || wparam.0 == 0 && l.config.win_key_enabled())
+                {
+                    util::perf::input("hotkey_to_content");
+                    l.toggle();
+                }
+            });
         }
         WM_APP_SHOW => {
             with_launcher(Launcher::show);

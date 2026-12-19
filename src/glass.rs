@@ -59,7 +59,7 @@ pub fn prepare(window: HWND, rect: RECT, dpi: u32, style: Style, radius: f32, ti
     let Some(request) = request_at(window, rect, dpi as f32, style, radius, tint, bounds) else {
         return true;
     };
-    desktop::latest(window, request).is_some_and(|image| image.pixels == request.lens.pixels)
+    desktop::prepare(window, request)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

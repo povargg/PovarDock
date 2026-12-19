@@ -354,8 +354,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                 });
                 match action {
                     Action::Consume => return LRESULT(1),
-                    Action::Launcher if mask_start_menu() => {
-                        let _ = unsafe { PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(0), LPARAM(0)) };
+                    Action::Launcher => {
+                        let posted = unsafe { PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(0), LPARAM(0)) };
+                        if posted.is_ok() && mask_start_menu(Some(event)) {
+                            return LRESULT(1);
+                        }
                     }
                     Action::Desktop {
                         action,
@@ -370,7 +373,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         if posted.is_ok() {
                             // Masking Start is best-effort. A blocked SendInput
                             // must not prevent the desktop request from reaching the dock.
-                            let _ = mask_start_menu();
+                            let _ = mask_start_menu(None);
                             KEYBOARD.with(|state| {
                                 let mut keys = state.get();
                                 keys.consume_digit(key);
@@ -389,22 +392,42 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn mask_start_menu() -> bool {
-    // Explorer must see a chord before Win-up. 0xE8 is unassigned and is
-    // already used to mask Start when a bare Win tap opens the launcher.
-    let key = |flags| INPUT {
+fn mask_start_menu(win_release: Option<&KBDLLHOOKSTRUCT>) -> bool {
+    let (inputs, count) = start_mask_inputs(win_release);
+    unsafe { SendInput(&inputs[..count], size_of::<INPUT>() as i32) == count as u32 }
+}
+
+fn start_mask_inputs(win_release: Option<&KBDLLHOOKSTRUCT>) -> ([INPUT; 3], usize) {
+    let key = |vk, flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0xE8),
+                wVk: vk,
                 dwFlags: flags,
                 dwExtraInfo: INJECTED_INPUT_TAG,
                 ..Default::default()
             },
         },
     };
-    let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
-    unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) == inputs.len() as u32 }
+    // Send the replacement Win-up in the same batch, after the unassigned
+    // key. Passing the physical release through can let Start see it first.
+    let mask_key = VIRTUAL_KEY(0xE8);
+    let mut inputs = [
+        key(mask_key, Default::default()),
+        key(mask_key, KEYEVENTF_KEYUP),
+        INPUT::default(),
+    ];
+    let count = if let Some(event) = win_release {
+        let mut flags = KEYEVENTF_KEYUP;
+        if event.flags.contains(LLKHF_EXTENDED) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        inputs[2] = key(VIRTUAL_KEY(event.vkCode as u16), flags);
+        3
+    } else {
+        2
+    };
+    (inputs, count)
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -527,6 +550,24 @@ mod tests {
         keys.consume_digit(1);
         assert_eq!(press(&mut keys, ONE, false, false, shortcuts), Action::Consume);
         assert_eq!(press(&mut keys, L, false, false, shortcuts), Action::Pass);
+    }
+
+    #[test]
+    fn the_start_mask_releases_win_after_the_dummy_chord() {
+        let win_up = KBDLLHOOKSTRUCT {
+            flags: LLKHF_UP | LLKHF_EXTENDED,
+            ..event(R, false, false)
+        };
+        let (inputs, count) = start_mask_inputs(Some(&win_up));
+        assert_eq!(count, 3);
+        let [mask_down, mask_up, win_release] = inputs.map(|input| unsafe { input.Anonymous.ki });
+        assert_eq!(mask_down.wVk.0, 0xE8);
+        assert_eq!(mask_up.wVk.0, 0xE8);
+        assert_eq!(mask_up.dwFlags, KEYEVENTF_KEYUP);
+        assert_eq!(win_release.wVk, VK_RWIN);
+        assert_eq!(win_release.dwFlags, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY);
+        assert_eq!(win_release.dwExtraInfo, INJECTED_INPUT_TAG);
+        assert_eq!(start_mask_inputs(None).1, 2);
     }
 
     #[test]

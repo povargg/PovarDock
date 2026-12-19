@@ -22,7 +22,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(3);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(850);
 const RECOVERY_GRACE: Duration = Duration::from_millis(250);
 const GEOMETRY_QUIET: Duration = Duration::from_millis(100);
-pub(super) const PREPARATION_LIFETIME: Duration = Duration::from_millis(350);
+pub(super) const PREPARATION_LIFETIME: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bounds {
@@ -83,7 +83,14 @@ struct Panel {
     revision: u64,
     request: Request,
     phase: Phase,
-    image: Option<Arc<Image>>,
+    image: Option<(u64, Arc<Image>)>,
+}
+
+impl Panel {
+    fn prepared(&self, request: Request) -> Option<&Arc<Image>> {
+        let (revision, image) = self.image.as_ref()?;
+        (*revision == self.revision && self.request.same_scene(request)).then_some(image)
+    }
 }
 
 #[derive(Default)]
@@ -158,7 +165,7 @@ impl Panels {
             return false;
         };
         let changed = image.is_some() || panel.image.is_some();
-        panel.image = image;
+        panel.image = image.map(|image| (ticket.revision, image));
         changed
     }
 
@@ -286,6 +293,20 @@ unsafe extern "system" fn retry_affinity(_: HWND, _: u32, timer: usize, _: u32) 
 }
 
 pub(super) fn latest(window: HWND, request: Request) -> Option<Arc<Image>> {
+    update(window, request, |panel| {
+        panel.image.as_ref().map(|(_, image)| Arc::clone(image))
+    })
+    .flatten()
+}
+
+pub(super) fn prepare(window: HWND, request: Request) -> bool {
+    update(window, request, |panel| {
+        panel.phase == Phase::Fallback || panel.prepared(request).is_some()
+    })
+    .unwrap_or(false)
+}
+
+fn update<R>(window: HWND, request: Request, read: impl FnOnce(&Panel) -> R) -> Option<R> {
     SERVICE.with(|slot| {
         let mut service = slot.try_borrow_mut().ok()?;
         if service.is_none() {
@@ -336,7 +357,7 @@ pub(super) fn latest(window: HWND, request: Request) -> Option<Arc<Image>> {
         service.set_preparation(key, request.bounds.preparation_deadline());
         service.shared.wake.notify_one();
         let panels = service.shared.panels.lock().unwrap_or_else(|e| e.into_inner());
-        panels.by_window.get(&key)?.image.clone()
+        panels.by_window.get(&key).map(read)
     })
 }
 
@@ -349,9 +370,7 @@ pub(super) fn prepared(window: HWND, request: Request) -> Option<Arc<Image>> {
             .panels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let panel = panels.by_window.get(&(window.0 as isize))?;
-        let image = panel.image.as_ref()?;
-        (panel.request.same_scene(request) && image.pixels == request.lens.pixels).then(|| Arc::clone(image))
+        panels.by_window.get(&(window.0 as isize))?.prepared(request).cloned()
     })
 }
 
@@ -372,7 +391,12 @@ pub(super) fn handoff(source: HWND, destination: HWND) {
             .unwrap_or_else(|e| e.into_inner())
             .by_window
             .get(&source_key)
-            .and_then(|panel| panel.image.as_ref().map(|image| (panel.request, Arc::clone(image))));
+            .and_then(|panel| {
+                panel
+                    .image
+                    .as_ref()
+                    .map(|(_, image)| (panel.request, Arc::clone(image)))
+            });
         let Some((mut request, image)) = source else { return };
         service.restore(target_key);
         if service.exclusions.contains_key(&target_key) {
@@ -541,6 +565,7 @@ struct View {
     retry_at: Instant,
     first_frame_due: Option<Instant>,
     stale_rect_since: Option<(u64, Instant)>,
+    refreshed_revision: Option<u64>,
     lease: Option<u64>,
 }
 
@@ -553,6 +578,7 @@ impl View {
             retry_at: now,
             first_frame_due: None,
             stale_rect_since: None,
+            refreshed_revision: None,
             lease: None,
         }
     }
@@ -563,6 +589,7 @@ impl View {
         self.retry_at = Instant::now() + RETRY_DELAY;
         self.first_frame_due = None;
         self.stale_rect_since = None;
+        self.refreshed_revision = None;
         self.lease = None;
         phase(shared, ticket, Phase::Fallback);
     }
@@ -588,29 +615,26 @@ impl View {
     fn no_new_frame(&mut self, shared: &Shared, ticket: Ticket, now: Instant) {
         if let Some((last, _)) = &self.last
             && last.request.rect == ticket.request.rect
+            && last.revision != ticket.revision
+            && let Some(optics) = &mut self.optics
         {
-            if last.revision != ticket.revision {
-                let result = self
-                    .optics
-                    .as_mut()
-                    .and_then(|optics| optics.repaint(ticket.request.lens).ok().flatten());
-                if let Some(bytes) = result {
-                    self.present(shared, ticket, bytes);
-                } else {
-                    self.fallback(shared, ticket);
-                }
+            if let Ok(Some(bytes)) = optics.repaint(ticket.request.lens) {
+                self.present(shared, ticket, bytes);
+            } else {
+                self.fallback(shared, ticket);
             }
-        } else if self.first_frame_due.is_some_and(|deadline| now >= deadline) {
+        } else if self.last.is_none() && self.first_frame_due.is_some_and(|deadline| now >= deadline) {
             self.fallback(shared, ticket);
         }
     }
 
     /// An excluded window can resize without producing a desktop present.
     fn needs_geometry_refresh(&mut self, ticket: Ticket, now: Instant) -> bool {
-        if !self
-            .last
-            .as_ref()
-            .is_some_and(|(last, _)| last.request.rect != ticket.request.rect)
+        if self.refreshed_revision == Some(ticket.revision)
+            || !self
+                .last
+                .as_ref()
+                .is_some_and(|(last, _)| last.request.rect != ticket.request.rect)
         {
             self.stale_rect_since = None;
             return false;
@@ -685,13 +709,15 @@ fn render_output(
         if output.retry_at > now {
             return;
         }
-        output.opened_after = 0;
         match open_capture(monitor) {
             Ok((capture, opened_after)) => {
                 output.capture = Some(capture);
                 output.opened_after = opened_after;
             }
-            Err(_) if output.recover_until.is_some() => return,
+            Err(_) if output.opened_after != 0 => {
+                output.recover_until.get_or_insert(now + RECOVERY_GRACE);
+                return;
+            }
             Err(_) => {
                 output.retry_at = now + RETRY_DELAY;
                 for &ticket in tickets {
@@ -755,12 +781,8 @@ fn render_output(
         // A hidden preview can join an already-live dock without causing a
         // desktop present. Refresh the shared source after its exclusion and
         // keep the dock's published bitmap while the new image arrives.
-        reopen_output(output, views, &active, now);
-        let Ok((capture, opened_after)) = open_capture(monitor) else {
-            return;
-        };
-        output.capture = Some(capture);
-        output.opened_after = opened_after;
+        refresh_output(output, views, &active);
+        return;
     }
     let Some(capture) = &mut output.capture else { return };
     let device = capture.device().clone();
@@ -780,7 +802,7 @@ fn render_output(
                 let Phase::Capturing { since, .. } = ticket.phase else {
                     continue;
                 };
-                let new_source = output.opened_after >= since && view.last.is_none();
+                let new_source = output.opened_after >= since;
                 if !usable_desktop_frame(frame.presented, since, new_source) {
                     view.no_new_frame(shared, ticket, now);
                     continue;
@@ -792,10 +814,11 @@ fn render_output(
                     view.fallback(shared, ticket);
                     continue;
                 };
-                if view
-                    .last
-                    .as_ref()
-                    .is_some_and(|(last, _)| last.request.rect == request.rect)
+                if view.optics.is_some()
+                    && view
+                        .last
+                        .as_ref()
+                        .is_some_and(|(last, _)| last.request.rect == request.rect)
                     && !frame.touches(region)
                 {
                     view.no_new_frame(shared, ticket, now);
@@ -821,7 +844,10 @@ fn render_output(
         Err(error) => Some(error.code()),
     };
     match error {
-        Some(DXGI_ERROR_ACCESS_LOST) => reopen_output(output, views, &active, now),
+        Some(DXGI_ERROR_ACCESS_LOST) => {
+            output.recover_until.get_or_insert(now + RECOVERY_GRACE);
+            refresh_output(output, views, &active);
+        }
         Some(_) => fall_back_output(output, views, shared, &active, now),
         None if active.iter().any(|&ticket| {
             views
@@ -830,23 +856,21 @@ fn render_output(
                 .needs_geometry_refresh(ticket, now)
         }) =>
         {
-            reopen_output(output, views, &active, now);
+            refresh_output(output, views, &active);
         }
         None => {}
     }
 }
 
-fn reopen_output(output: &mut Output, views: &mut HashMap<isize, View>, tickets: &[Ticket], now: Instant) {
-    // Keep the published bitmaps and their capture exclusion while opening a
-    // fresh desktop image. Device resources must be rebuilt for the new output.
-    let deadline = *output.recover_until.get_or_insert(now + RECOVERY_GRACE);
+fn refresh_output(output: &mut Output, views: &mut HashMap<isize, View>, tickets: &[Ticket]) {
+    // Opening another panel can require a fresh desktop image. Rebuild the
+    // device resources and keep the last frame for each existing panel.
     output.capture = None;
     for ticket in tickets {
         let view = views.get_mut(&ticket.window).unwrap();
         view.optics = None;
-        view.last = None;
-        view.first_frame_due = Some(deadline);
         view.stale_rect_since = None;
+        view.refreshed_revision = Some(ticket.revision);
     }
 }
 
@@ -1017,6 +1041,7 @@ mod tests {
         let replacement = panels.request(window, moved);
         assert!(replacement.phase == ticket.phase);
         assert!(panels.by_window[&window].image.is_some());
+        assert!(panels.by_window[&window].prepared(moved).is_none());
         assert!(!panels.publish(ticket, Some(image())));
         panels.remove(ticket);
         assert!(panels.by_window.contains_key(&window));
@@ -1065,6 +1090,43 @@ mod tests {
         let panel = &panels.by_window[&window];
         assert!(panel.phase == active.phase);
         assert!(panel.image.is_some());
+    }
+
+    #[test]
+    fn a_popup_that_never_gets_a_frame_does_not_clear_the_dock() {
+        let shared = Shared::default();
+        let mut panels = shared.panels.lock().unwrap();
+        let dock = enable(&mut panels, 1, request());
+        let popup = enable(&mut panels, 2, request());
+        drop(panels);
+
+        let now = Instant::now();
+        let deadline = now + FIRST_FRAME_TIMEOUT;
+        let mut dock_view = View::new(dock.request.monitor, now);
+        dock_view.present(&shared, dock, vec![0; 16]);
+        let mut popup_view = View::new(popup.request.monitor, now);
+        popup_view.first_frame_due = Some(deadline);
+        let mut views = HashMap::from([(dock.window, dock_view), (popup.window, popup_view)]);
+        let mut output = Output {
+            capture: None,
+            retry_at: now,
+            opened_after: 1,
+            recover_until: None,
+        };
+
+        refresh_output(&mut output, &mut views, &[dock, popup]);
+        assert!(output.recover_until.is_none());
+        views
+            .get_mut(&dock.window)
+            .unwrap()
+            .no_new_frame(&shared, dock, deadline);
+        views
+            .get_mut(&popup.window)
+            .unwrap()
+            .no_new_frame(&shared, popup, deadline);
+        let panels = shared.panels.lock().unwrap();
+        assert!(panels.by_window[&dock.window].prepared(dock.request).is_some());
+        assert!(panels.by_window[&popup.window].phase == Phase::Fallback);
     }
 
     #[test]

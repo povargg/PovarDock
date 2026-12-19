@@ -1109,7 +1109,10 @@ impl Settings {
 
     fn conflict_warning(&self, p: Palette) -> Option<Div> {
         let enabled = self.powertoys.as_ref().copied().unwrap_or(false);
-        (!self.config.win_key && system::has_shortcut_conflict(&self.config.hotkey, enabled)).then(|| {
+        (!self.config.windows_taskbar_only
+            && !self.config.win_key
+            && system::has_shortcut_conflict(&self.config.hotkey, enabled))
+        .then(|| {
             note(
                 "PowerToys Run is on and also uses Alt+Space. Turn it off in PowerToys Settings, or choose another shortcut.",
                 p.warn,
@@ -1204,9 +1207,14 @@ impl Settings {
     fn win_key_row(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         row(
             "Use Win key",
-            "Tap the Windows key alone to open PovarDock instead of Start.",
+            if self.config.windows_taskbar_only {
+                "The Windows key opens Start in Windows taskbar mode."
+            } else {
+                "Tap the Windows key alone to open PovarDock instead of Start."
+            },
             Switch::new("win-key")
                 .checked(self.config.win_key)
+                .disabled(self.config.windows_taskbar_only)
                 .accessibility_label("Use Win key")
                 .on_change(cx.listener(|this, enabled: &bool, window, cx| {
                     this.save("win_key", (*enabled).into(), window, cx);
@@ -1246,7 +1254,7 @@ impl Settings {
                 group(p)
                     .child(row(
                         "Use the Windows taskbar only",
-                        "Turns off the dock. Your virtual desktop shortcuts still work.",
+                        "Turns off the dock and its Search shortcut. Virtual desktop shortcuts still work.",
                         Switch::new("windows-taskbar-only")
                             .checked(windows_taskbar_only)
                             .accessibility_label("Use the Windows taskbar only")

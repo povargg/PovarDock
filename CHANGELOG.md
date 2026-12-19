@@ -4,6 +4,14 @@ User-facing changes in each release. Each release on GitHub lists these notes an
 
 ## Unreleased
 
+## 0.11.1 - 2026-12-19
+
+### Fixes
+
+- Restore the Win key binding for PovarDock Search when switching back from the Windows taskbar.
+- Prepare Live Liquid Glass before showing dock tooltips, the desktop indicator and the power menu.
+- Keep the dock's glass visible while the notification area prepares its first frame.
+
 ## 0.11.0 - 2026-12-19
 
 ### New
